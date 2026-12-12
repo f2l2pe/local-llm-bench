@@ -18,3 +18,7 @@ models.json
 # private agent/workflow state
 state.md
 .venv/
+
+# ICM context workspace
+02-work/
+03-verify/

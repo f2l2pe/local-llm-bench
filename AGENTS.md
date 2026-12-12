@@ -26,3 +26,18 @@ Layout: `bench.py` (CLI), `pipeline.py` (batch tune + run), `roster.py` (models.
 - Don't add dependencies. Don't retry wrong answers; scores must stay comparable.
 - Before finishing a change: `python -m unittest discover -s tests -q` and `python -m unittest scripts.test_run_local`.
 - Grep before opening large files (`bench.py`, `tasks.py`, `suite.py`, `scripts/run_local.py` are big); read line ranges.
+
+## ICM context routing (multi-step work)
+For multi-step tasks, work in numbered stages so each step reads only what it needs.
+
+| Stage | Folder | Purpose | In git? |
+| :--- | :--- | :--- | :--- |
+| 00 | `00-spec/` | Spec, constraints, acceptance criteria | Yes |
+| 01 | `01-plan/` | Step plan and target file paths | Yes (optional) |
+| 02 | `02-work/` | Active edits and drafts | No |
+| 03 | `03-verify/` | Test outputs and checks | No |
+
+- On resume, read this file, then `state.md`, then only the active stage folder. Don't list or read unrelated folders.
+- `state.md` (gitignored, 30 lines max): Active Stage, Goal, Done, Next Action, Key Files, Decisions. Overwrite stale bullets, don't append logs.
+- When a stage finishes, update `state.md` and suggest a fresh chat or `/compact`.
+- Don't run Best-of-N or extra review loops unless asked.
