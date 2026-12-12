@@ -70,6 +70,7 @@ To benchmark a server you manage yourself (Strata, Ollama, vLLM, LM Studio, or a
 python bench.py --backend openai status
 python bench.py --backend openai probe
 python bench.py --backend openai run --tag my_model
+python pipeline.py --backend openai --phase 2 --only my_model
 ```
 
 Settings live under `openai` in `config.json` (or environment variables):
@@ -81,10 +82,11 @@ Settings live under `openai` in `config.json` (or environment variables):
 | `model` | `OPENAI_MODEL` | Model id sent in `/v1/chat/completions`. When `null`/unset, auto-detected from `GET {base_url}/models` (`data[0].id`). |
 | `send_llamacpp_params` | — | `false` (default): omit llama.cpp-only sampling fields (`top_k`, `min_p`, `reasoning_effort`) so strict servers don't return HTTP 400/422. Set `true` when the server accepts them. |
 
-Because the `openai` backend is unmanaged (it never starts, stops, or loads models):
-- Phase 1 (`bench.py tune` / `sweep`) and `bench.py run --tune-file` / `--preset` are refused with exit code 2.
-- `pipeline.py --backend openai` skips Phase 1 and runs Phase 2 against the currently loaded model (pass `--only <tag>` when benchmarking a single loaded model).
-- `bench.py compare` prints a warning when comparing tags recorded under different backends.
+Differences from Unsloth and managed `llamacpp`:
+- The backend never starts, stops, or loads a model. Phase 1 (`bench.py tune` / `sweep`) and `bench.py run --tune-file` / `--preset` are refused with exit code 2. `pipeline.py --backend openai` skips Phase 1; because one externally loaded model serves all requests, use `--only <tag>` or a roster with one priority tag (`--priority`) to select a single result tag.
+- `resident_mib` is always `null`; this unmanaged backend cannot measure the external server's process VRAM.
+- If the server omits its `timings` object, decode speed uses the client-side fallback `completion_tokens / wall_s` (and prompt speed may be unavailable).
+- `bench.py compare` warns when result tags have different backends. Legacy result files without `meta.backend` are treated as `unsloth`.
 
 ### Configuration
 
@@ -156,10 +158,10 @@ Example leaderboard output (illustrative values, not real results):
 
 ## Two-phase workflow
 
-1. **Phase 1, speed tuning** (`bench.py tune`): staged coordinate search under `--vram-cap-mib` across offload (`n_cpu_moe` for MoE, `gpu_layers` for dense), `cache_type_kv` (`q4_0,q8_0,f16`), `speculative_type` (`none,ngram,mtp,mtp+ngram`), `spec_draft_n_max` (`2,3,4`), `load_mode` (`mmap,auto`) and `threads`. Saves `tune/<tag>.json` with a `best_payload`.
-2. **Phase 2, task suite** (`bench.py run --tune-file tune/<tag>.json`): loads `best_payload` and runs the suite.
+1. **Phase 1, speed tuning** (`bench.py tune`): staged coordinate search under `--vram-cap-mib` across offload (`n_cpu_moe` for MoE, `gpu_layers` for dense), `cache_type_kv` (`q4_0,q8_0,f16`), `speculative_type` (`none,ngram,mtp,mtp+ngram`), `spec_draft_n_max` (`2,3,4`), `load_mode` (`mmap,auto`) and `threads`. The binary-search offload bound is `--max-offload` (default 64 for MoE, 99 for dense layers) when `--offload-grid` is not set. Saves `tune/<tag>.json` with a `best_payload`.
+2. **Phase 2, task suite** (`bench.py run --tune-file tune/<tag>.json`): loads `best_payload` and runs the suite. The unmanaged `openai` backend skips Phase 1 and runs without a tune file against its already-loaded model.
 
-`pipeline.py` runs both phases for every roster entry (`--only TAG,...`, `--priority`, `--phase 1|2|both`, `--list`).
+`pipeline.py` runs both phases for every roster entry (`--only TAG,...`, `--priority`, `--phase 1|2|both`, `--list`). For `openai`, use `--phase 2 --only <tag>` (or a single priority tag) because all roster entries would target the same externally loaded model.
 
 Raw samples go to `results/<tag>.jsonl` (one meta line, then one line per sample). Generated code and agent workspaces go to `runs/<tag>/<task>/s<i>/`. These directories are gitignored.
 

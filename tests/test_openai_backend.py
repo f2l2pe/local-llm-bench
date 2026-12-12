@@ -14,6 +14,7 @@ from unittest import mock
 
 import backends
 import bench
+import pipeline
 import unsloth_client as uc
 
 
@@ -21,6 +22,8 @@ class _Stub(http.server.BaseHTTPRequestHandler):
     chats: list = []  # request bodies of POST /chat/completions
     gets: list = []  # headers of GET /models
     paths: list = []  # raw paths of GET requests
+    models_payload: dict | None = None
+    sse_raw: bytes | None = None
 
     def log_message(self, *args):  # keep test output quiet
         pass
@@ -36,7 +39,8 @@ class _Stub(http.server.BaseHTTPRequestHandler):
         _Stub.gets.append(dict(self.headers))
         _Stub.paths.append(self.path)
         if self.path.endswith("/models"):
-            self._send(json.dumps({"data": [{"id": "stub-model"}, {"id": "other"}]}).encode())
+            payload = _Stub.models_payload if _Stub.models_payload is not None else {"data": [{"id": "stub-model"}, {"id": "other"}]}
+            self._send(json.dumps(payload).encode())
         else:
             self.send_response(404)
             self.end_headers()
@@ -44,6 +48,9 @@ class _Stub(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         _Stub.chats.append(json.loads(self.rfile.read(length) or b"{}"))
+        if _Stub.sse_raw is not None:
+            self._send(_Stub.sse_raw, "text/event-stream")
+            return
         events = [
             {"choices": [{"delta": {"content": "```python\nprint(1)\n```"}, "finish_reason": None}]},
             {"choices": [{"delta": {}, "finish_reason": "stop"}]},
@@ -70,6 +77,8 @@ class OpenAIStubTestCase(unittest.TestCase):
         _Stub.chats.clear()
         _Stub.gets.clear()
         _Stub.paths.clear()
+        _Stub.models_payload = None
+        _Stub.sse_raw = None
 
     def tearDown(self):
         uc.set_backend(None)
@@ -230,6 +239,75 @@ class TestCommandGuards(OpenAIStubTestCase):
     def test_compare_no_warning_for_same_or_legacy_backend(self):
         self.assertNotIn("Warning: comparing", self._compare("openai", "openai"))
         self.assertNotIn("Warning: comparing", self._compare(None, "unsloth"))  # files predating the field
+
+    def test_empty_models_list_reports_no_models_and_raises_on_probe_or_run(self):
+        _Stub.models_payload = {"data": []}
+        uc.set_backend(backends.OpenAIBackend(self.base))
+        st = uc.get_status("", "")
+        self.assertEqual(st["status"], "no_models")
+        meta = uc.extract_status_meta(st)
+        self.assertIsNone(meta["model_id"])
+
+        cfg = {"backend": "openai", "base_url": self.base, "api_key": "none"}
+        probe_args = bench.build_parser().parse_args(["probe"])
+        with self.assertRaisesRegex(RuntimeError, "No active model loaded"):
+            bench.cmd_probe(probe_args, cfg)
+
+        with tempfile.TemporaryDirectory() as td:
+            run_args = bench.build_parser().parse_args(
+                ["run", "--tag", "empty", "--tasks", "semver", "--repeats", "1", "--results-dir", td]
+            )
+            with self.assertRaisesRegex(RuntimeError, "No model loaded"):
+                bench.cmd_run(run_args, cfg)
+
+    def test_sse_streaming_without_space_after_colon_and_usage_chunk(self):
+        _Stub.sse_raw = (
+            b'data:{"choices":[{"delta":{"reasoning_content":"step 1"},"finish_reason":null}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"```python\\nx = 42\\n```"},"finish_reason":"stop"}]}\n\n'
+            b'data:{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}\n\n'
+            b'data:[DONE]\n\n'
+        )
+        uc.set_backend(backends.OpenAIBackend(self.base))
+        values = iter([200.0, 200.5])
+        with mock.patch.object(uc.time, "time", side_effect=lambda: next(values, 200.5)):
+            res = uc.chat_complete(self.base, "none", "stub-model", "hi")
+        self.assertEqual(res["code"], "x = 42")
+        self.assertEqual(res["reasoning_chars"], len("step 1"))
+        self.assertEqual(res["tokens"], 8)
+        self.assertEqual(res["prompt_tokens"], 12)
+        self.assertEqual(res["tps"], 16.0)
+        self.assertFalse(res["truncated"])
+
+    def test_pipeline_openai_refuses_multi_tag_and_runs_single_tag(self):
+        with tempfile.TemporaryDirectory() as td:
+            roster_path = Path(td) / "models.json"
+            roster_path.write_text(
+                json.dumps({
+                    "vram_cap_mib": 12250,
+                    "models": [
+                        {"tag": "m1", "repo": "o/r1", "quant": "Q4_K_M", "offload": "moe", "role": 1, "priority": True},
+                        {"tag": "m2", "repo": "o/r2", "quant": "Q4_K_M", "offload": "moe", "role": 1, "priority": False},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(pipeline.sys, "argv", ["pipeline.py", "--backend", "openai", "--models", str(roster_path)]):
+                with self.assertRaises(SystemExit) as cm:
+                    pipeline.main()
+                self.assertIn("openai backend runs one loaded model at a time", str(cm.exception))
+
+            ran_cmds: list[list[str]] = []
+            with mock.patch.object(
+                pipeline.sys,
+                "argv",
+                ["pipeline.py", "--backend", "openai", "--models", str(roster_path), "--only", "m1", "--no-leaderboard"],
+            ), mock.patch.object(pipeline, "_run", side_effect=lambda cmd, what: (ran_cmds.append(cmd), 0)[1]), \
+               contextlib.redirect_stdout(io.StringIO()):
+                pipeline.main()
+            self.assertEqual(len(ran_cmds), 1)
+            self.assertIn("run", ran_cmds[0])
+            self.assertIn("m1", ran_cmds[0])
+            self.assertNotIn("--tune-file", ran_cmds[0])
 
 
 if __name__ == "__main__":

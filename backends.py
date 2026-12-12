@@ -148,9 +148,13 @@ def _gpu_total_used_mib() -> int | None:
     return None
 
 
+_WIN_COUNTER_UNAVAILABLE = False
+
+
 def _windows_process_vram_mib(pid: int) -> int | None:
     """Dedicated GPU memory of one process via Windows performance counters (any GPU vendor)."""
-    if os.name != "nt":
+    global _WIN_COUNTER_UNAVAILABLE
+    if os.name != "nt" or _WIN_COUNTER_UNAVAILABLE:
         return None
     ps = (
         f"(Get-Counter '\\GPU Process Memory(pid_{pid}*)\\Dedicated Usage' -ErrorAction Stop)"
@@ -158,9 +162,12 @@ def _windows_process_vram_mib(pid: int) -> int | None:
     )
     out = _run_text(["powershell", "-NoProfile", "-Command", ps], timeout=30)
     try:
-        return int(out.strip()) // (1024 * 1024) if out and out.strip() else None
+        if out and out.strip():
+            return int(out.strip()) // (1024 * 1024)
     except ValueError:
-        return None
+        pass
+    _WIN_COUNTER_UNAVAILABLE = True
+    return None
 
 
 # ----------------------------------------------------------------------------- llama.cpp backend

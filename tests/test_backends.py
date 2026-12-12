@@ -60,6 +60,19 @@ class TestProbes(unittest.TestCase):
         self.assertEqual(backends.parse_rocm_smi(data), 2048)
         self.assertIsNone(backends.parse_rocm_smi("not json"))
 
+    def test_windows_counter_short_circuits_after_failure(self):
+        orig = backends._WIN_COUNTER_UNAVAILABLE
+        try:
+            backends._WIN_COUNTER_UNAVAILABLE = False
+            with mock.patch.object(backends.os, "name", "nt"), \
+                 mock.patch.object(backends, "_run_text", return_value=None) as run_text:
+                self.assertIsNone(backends._windows_process_vram_mib(1234))
+                self.assertTrue(backends._WIN_COUNTER_UNAVAILABLE)
+                self.assertIsNone(backends._windows_process_vram_mib(1234))
+                self.assertEqual(run_text.call_count, 1)
+        finally:
+            backends._WIN_COUNTER_UNAVAILABLE = orig
+
 
 class TestSelection(unittest.TestCase):
     def tearDown(self):

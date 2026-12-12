@@ -51,6 +51,8 @@ def phase1(tag: str, repo: str, quant: str, axis: str, args: argparse.Namespace)
         cmd.extend(["--reasoning-effort", args.reasoning_effort])
     if args.offload_grid is not None:
         cmd.extend(["--offload-grid", args.offload_grid])
+    if getattr(args, "max_offload", None) is not None:
+        cmd.extend(["--max-offload", str(args.max_offload)])
     if args.allow_q4_kv:
         cmd.append("--allow-q4-kv")
     for flag, val in [
@@ -129,6 +131,7 @@ def main() -> None:
     ap.add_argument("--reasoning-effort", default=None)
     ap.add_argument("--seed", type=int, default=1000)
     ap.add_argument("--offload-grid", default=None)
+    ap.add_argument("--max-offload", type=int, default=None)
     ap.add_argument("--allow-q4-kv", action="store_true")
     ap.add_argument("--kv-levels", default=None)
     ap.add_argument("--spec-modes", default=None)

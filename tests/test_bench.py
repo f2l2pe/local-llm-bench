@@ -549,7 +549,10 @@ class TestTuneGranular(unittest.TestCase):
                 "n_cpu_moe": payload.get("n_cpu_moe", 0),
             }
 
+        chat_specs: list[str] = []
+
         def fake_chat(base_url, api_key, model_id, prompt, **kw):
+            chat_specs.append(str(loaded_spec[-1]))
             tps = 60.0 if "mtp" in str(loaded_spec[-1]) else 40.0
             return self._response(decode=tps)
 
@@ -575,8 +578,98 @@ class TestTuneGranular(unittest.TestCase):
             data = json.loads((Path(td) / "noop.json").read_text(encoding="utf-8"))
             warnings = [r for r in data["rows"] if r.get("warning") == "mtp_no_head_detected"]
             self.assertTrue(warnings)
+            self.assertEqual(warnings[0]["mtp_resident_delta_mib"], 0)
             self.assertFalse([r for r in data["rows"] if r["stage"] == "draft_n"])
             self.assertEqual(data["best"]["spec"], "none")
+            # spec_baseline uses load-only cache from offload_bs, so only 2 timed candidates run chat
+            self.assertEqual(len(chat_specs), 6)
+
+    def test_spec_baseline_uses_load_only_when_offload_backed_off(self):
+        loaded: list[tuple[int, str]] = []
+        chat_calls: list[tuple[int, str]] = []
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            moe = payload.get("n_cpu_moe", 0)
+            spec = payload.get("speculative_type", "none")
+            loaded.append((moe, spec))
+            if moe < 4 or ("mtp" in spec and moe < 8):
+                res = 13000
+            else:
+                res = 11000
+            return {"model_identifier": payload["model_path"], "resident_mib": res, "n_cpu_moe": moe}
+
+        def fake_chat(base_url, api_key, model_id, prompt, **kw):
+            chat_calls.append(loaded[-1])
+            return self._response(decode=65.0 if "mtp" in loaded[-1][1] else 50.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            args = bench.build_parser().parse_args([
+                "tune", "--model", "org/m", "--quant", "Q", "--tag", "spec_load_only",
+                "--offload-axis", "moe", "--offload-grid", "4",
+                "--kv-levels", "q8_0", "--spec-modes", "none,mtp+ngram",
+                "--load-modes", "mmap", "--threads", "6", "--probes", "1", "--tune-dir", td,
+            ])
+            with mock.patch.object(bench.uc, "load_model", fake_load), \
+                 mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+                 mock.patch.object(bench.uc, "chat_complete", fake_chat):
+                rc = bench.cmd_tune(args, {"base_url": "http://x/v1", "api_key": "k"})
+
+            self.assertEqual(rc, 0)
+            data = json.loads((Path(td) / "spec_load_only.json").read_text(encoding="utf-8"))
+            base_rows = [r for r in data["rows"] if r["stage"] == "spec_baseline"]
+            self.assertEqual(len(base_rows), 1)
+            self.assertIsNone(base_rows[0]["decode_tps"])
+            self.assertNotIn((8, "none"), chat_calls)
+            warnings = [r for r in data["rows"] if r.get("warning") == "mtp_no_head_detected"]
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(warnings[0]["mtp_resident_delta_mib"], 0)
+
+    def test_measure_probe_excludes_mid_context_from_decode_tps(self):
+        calls: list[tuple[int, str]] = []
+
+        def fake_run_probe(cfg, model_id, max_tokens, temp, reasoning_effort, seed=None, prompt=bench.PROBE_PROMPT, **kw):
+            calls.append((max_tokens, prompt))
+            if max_tokens == 32:
+                return {"tps": 10.0, "prompt_tps": 100.0, "wall_s": 0.5, "tokens": 32}, {"resident_mib": 8000}
+            if prompt == bench.MID_CONTEXT_PROMPT:
+                return {"tps": 5.0, "prompt_tps": 400.0, "wall_s": 25.0, "tokens": 128}, {"resident_mib": 8100}
+            return {"tps": 80.0, "prompt_tps": 200.0, "wall_s": 4.8, "tokens": 384}, {"resident_mib": 8000}
+
+        with mock.patch.object(bench, "_run_probe", side_effect=fake_run_probe):
+            res = bench._measure_probe(
+                {"base_url": "http://x/v1", "api_key": "k"}, "m",
+                probes=2, max_tokens=384, temp=0.2, reasoning_effort=None, seed=1000,
+            )
+        self.assertEqual(res["decode_tps"], 80.0)
+        self.assertEqual(res["wall_s"], 4.8)
+        self.assertEqual(res["mid_prompt_tps"], 400.0)
+        self.assertEqual(res["prompt_tps"], 200.0)
+        self.assertEqual(res["tokens"], 384)
+
+    def test_max_offload_allows_large_moe_binary_search(self):
+        def fake_load(base_url, api_key, payload, timeout=180):
+            moe = payload.get("n_cpu_moe", 0)
+            return {
+                "model_identifier": payload["model_path"],
+                "resident_mib": 13000 if moe < 52 else 11500,
+                "n_cpu_moe": moe,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            args = bench.build_parser().parse_args([
+                "tune", "--model", "org/m", "--quant", "Q", "--tag", "moe52",
+                "--offload-axis", "moe", "--max-offload", "64",
+                "--kv-levels", "q8_0", "--spec-modes", "none",
+                "--load-modes", "mmap", "--threads", "6", "--probes", "1", "--tune-dir", td,
+            ])
+            with mock.patch.object(bench.uc, "load_model", fake_load), \
+                 mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+                 mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: self._response()):
+                rc = bench.cmd_tune(args, {"base_url": "http://x/v1", "api_key": "k"})
+
+            self.assertEqual(rc, 0)
+            data = json.loads((Path(td) / "moe52.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["best"]["n_cpu_moe"], 52)
 
     def test_eval_with_backoff_steps_mtp_offload_until_fit(self):
         def fake_load(base_url, api_key, payload, timeout=180):

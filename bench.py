@@ -407,8 +407,6 @@ def _measure_probe(
     )
     if mid_res.get("prompt_tps") is not None:
         ptps_vals.append(mid_res["prompt_tps"])
-    tps_vals.append(mid_res["tps"])
-    wall_vals.append(mid_res["wall_s"])
     last_meta = mid_meta
 
     decode_tps = round(statistics.median(tps_vals), 1)
@@ -556,7 +554,12 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
         if args.offload_grid
         else None
     )
-    max_layers = max(offload_grid) if offload_grid else (40 if axis == "moe" else 99)
+    max_offload_arg = getattr(args, "max_offload", None)
+    max_layers = (
+        max(offload_grid)
+        if offload_grid
+        else (max_offload_arg if max_offload_arg is not None else (64 if axis == "moe" else 99))
+    )
     kv_levels = [x.strip() for x in args.kv_levels.split(",") if x.strip()]
     if not getattr(args, "allow_q4_kv", False):
         kv_levels = [k for k in kv_levels if k != "q4_0"]
@@ -744,7 +747,9 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
         )
         return row
 
-    def _better(cand: dict, incumbent: dict | None, margin: float = 0.02) -> bool:
+    default_margin = 0.03 if getattr(args, "probes", 2) <= 2 else 0.02
+
+    def _better(cand: dict, incumbent: dict | None, margin: float = default_margin) -> bool:
         if cand.get("status") != "ok" or cand.get("turn_s") is None:
             return False
         if incumbent is None or incumbent.get("turn_s") is None:
@@ -825,7 +830,7 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
 
         candidate_active = True
         if "mtp" in spec:
-            base_row = eval_candidate(
+            base_row = eval_load_only(
                 "spec_baseline",
                 make_cfg(
                     row["offload"], best["kv"], "none", None,
@@ -1323,6 +1328,8 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--tag", required=True, help="Tag for tune/<tag>.json")
     tn.add_argument("--offload-axis", default="moe", choices=["moe", "layers"])
     tn.add_argument("--offload-grid", default=None, help="Comma-separated ints overriding default offload grid")
+    tn.add_argument("--max-offload", type=int, default=None,
+                    help="Max offload bound for binary search when --offload-grid is unset (default: 64 for moe, 99 for layers)")
     tn.add_argument("--kv-levels", default="q8_0,f16")
     tn.add_argument("--allow-q4-kv", action="store_true", help="Allow q4_0 KV (tags result with quality_risk=q4_kv)")
     tn.add_argument("--spec-modes", default="none,ngram,mtp,mtp+ngram")

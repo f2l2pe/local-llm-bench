@@ -51,13 +51,14 @@ Roles: 1 = general/coding model, 2 = fast plan executor. `tasks_for_role(role)` 
 1. **Tune** (`bench.py tune`): staged coordinate search under the VRAM cap across offload
    (`n_cpu_moe` for MoE / `gpu_layers` for dense), `cache_type_kv` (`q4_0,q8_0,f16`),
    `speculative_type` (`none,ngram,mtp,mtp+ngram`), `spec_draft_n_max` (2–4), `load_mode`
-   (`mmap,auto`), `threads`. Emits `tune/<tag>.json` with `best_payload`.
+   (`mmap,auto`), `threads`. The binary-search bound is `--max-offload` (default 64 for MoE,
+   99 for dense layers) when `--offload-grid` is omitted. Emits `tune/<tag>.json` with `best_payload`.
 2. **Run** (`bench.py run --tune-file tune/<tag>.json`): the suite against `best_payload`.
 
 ## Backends
 - **Unsloth Studio** (default): loads models via its `/api/inference/*` API.
 - **llama.cpp** (`--backend llamacpp`): `backends.py` launches `llama-server` per load payload (`-hf repo:quant` or `-m file`), polls `/health`, and stops it at exit. MTP speculation is Unsloth-only. Resident VRAM comes from a best-effort probe (Windows per-process counters, `nvidia-smi`, `rocm-smi`); without one the VRAM cap is not enforced.
-- **OpenAI-compatible** (`--backend openai`): any server already running locally (Strata, Ollama, vLLM, LM Studio). Unmanaged: nothing is started, stopped, or loaded, so `tune`/`sweep` (Phase 1) and `--tune-file`/`--preset` are refused. Settings live under `openai` in `config.json` (`base_url`, `api_key`, `model`, `send_llamacpp_params`), overridable via `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL`. When `model` is `null` or empty, status queries `GET {base_url}/models` and uses `data[0]["id"]`.
+- **OpenAI-compatible** (`--backend openai`): any server already running locally (Strata, Ollama, vLLM, LM Studio). Unmanaged: nothing is started, stopped, or loaded, so `tune`/`sweep` (Phase 1) and `--tune-file`/`--preset` are refused; `pipeline.py` skips Phase 1 and requires a single selected tag. `resident_mib` is `null`. Settings live under `openai` in `config.json` (`base_url`, `api_key`, `model`, `send_llamacpp_params`), overridable via `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL`. When `model` is `null` or empty, status queries `GET {base_url}/models` and uses `data[0]["id"]`. If server timing metadata is absent, decode tok/s falls back to completion tokens divided by client wall time.
 - Results record the backend in their meta line; `bench.py compare` warns when comparing tags across different backends (missing `meta.backend` defaults to `unsloth`).
 
 ## Out of scope
