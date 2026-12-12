@@ -1,0 +1,35 @@
+{
+  "base_url": "http://127.0.0.1:8888/v1",
+  "api_key": "YOUR_UNSLOTH_API_KEY",
+  "backend": "unsloth",
+  "llamacpp": {
+    "bin": "llama-server",
+    "port": 8080,
+    "manage": true,
+    "extra_args": [],
+    "load_timeout": 900
+  },
+  "auto_start": true,
+  "unsloth_bin": "",
+  "startup_timeout": 45,
+  "idle_timeout_sec": 300,
+  "idle_action": "stop",
+  "prevent_sleep": true,
+  "temperature": 0.2,
+  "top_p": 0.95,
+  "top_k": 20,
+  "min_p": 0.0,
+  "presence_penalty": 0.0,
+  "repetition_penalty": 1.0,
+  "max_tokens": 8192,
+  "timeout": 300,
+  "max_turns": 25,
+  "context_compaction_ratio": 0.75,
+  "unsloth_chat_options": {
+    "auto_heal_tool_calls": true,
+    "nudge_tool_calls": true,
+    "context_overflow": "truncate_middle"
+  },
+  "task_profiles": {},
+  "presets": {}
+}

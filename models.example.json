@@ -1,0 +1,32 @@
+{
+  "vram_cap_mib": 12250,
+  "models": [
+    {
+      "tag": "qwen35_9b_q8_0",
+      "repo": "unsloth/Qwen3.5-9B-GGUF",
+      "quant": "Q8_0",
+      "offload": "layers",
+      "role": 2,
+      "priority": true,
+      "notes": "Small dense model; fits most 12-16 GB GPUs. Verify the quant exists in the repo file list."
+    },
+    {
+      "tag": "gemma4_26b_a4b_ud_iq3_s",
+      "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+      "quant": "UD-IQ3_S",
+      "offload": "moe",
+      "role": 2,
+      "priority": false,
+      "notes": "MoE; needs expert offload on 16 GB cards. Verify the quant exists in the repo file list."
+    },
+    {
+      "tag": "qwen4_ud_iq3_xxs",
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "quant": "UD-IQ3_XXS",
+      "offload": "moe",
+      "role": 1,
+      "priority": false,
+      "notes": "Larger MoE; expects CPU expert offload. Verify the quant exists in the repo file list."
+    }
+  ]
+}

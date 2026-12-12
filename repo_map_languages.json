@@ -1,0 +1,31 @@
+{
+  "js": {
+    "extensions": [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"],
+    "patterns": [
+      "^\\s*(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?class\\s+([A-Za-z_]\\w*)",
+      "^\\s*(?:export\\s+)?(?:interface|type|enum)\\s+([A-Za-z_]\\w*)",
+      "^\\s*(?:export\\s+)?(?:async\\s+)?function\\s+([A-Za-z_]\\w*\\s*\\([^)]*\\))",
+      "^\\s*(?:export\\s+)?(?:const|let)\\s+([A-Za-z_]\\w*)\\s*=\\s*(?:async\\s*)?\\([^)]*\\)\\s*=>"
+    ]
+  },
+  "go": {
+    "extensions": [".go"],
+    "patterns": [
+      "^\\s*type\\s+([A-Za-z_]\\w*\\s+(?:struct|interface))\\b",
+      "^\\s*func\\s+(?:\\([^)]+\\)\\s*)?([A-Za-z_]\\w*\\s*\\([^)]*\\))"
+    ]
+  },
+  "rs": {
+    "extensions": [".rs"],
+    "patterns": [
+      "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|enum|trait|impl)\\s+([A-Za-z_<>:, \\w]+?)\\s*\\{?$",
+      "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+([A-Za-z_]\\w*\\s*\\([^)]*\\))"
+    ]
+  },
+  "c_like": {
+    "extensions": [".java", ".cs", ".c", ".cpp", ".h", ".hpp"],
+    "patterns": [
+      "^\\s*(?:public|private|protected|internal|static|abstract|sealed|final|\\s)*\\b(?:class|interface|struct|enum)\\s+([A-Za-z_]\\w*)"
+    ]
+  }
+}

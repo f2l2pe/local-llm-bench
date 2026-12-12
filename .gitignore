@@ -1,0 +1,20 @@
+# generated outputs
+results/
+tune/
+runs/
+logs/
+__pycache__/
+*.pyc
+*.log
+*.err
+last-activity.txt
+watchdog.pid
+
+# local config and secrets
+config.json
+.env
+models.json
+
+# private agent/workflow state
+state.md
+.venv/

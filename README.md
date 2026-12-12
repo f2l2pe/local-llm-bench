@@ -1,0 +1,165 @@
+# local-llm-bench
+
+A seeded, time-budgeted coding benchmark for local GGUF models served by [Unsloth Studio](https://github.com/unslothai/unsloth). It reports scores with bootstrap confidence intervals, so you can tell a real difference between two models or quants from run-to-run noise.
+
+- **Bring your own models:** any GGUF repo on Hugging Face, listed in a roster file.
+- **Two phases:** (1) tune load settings for speed under a VRAM cap, (2) run a 12-task suite with hidden tests.
+- **Honest numbers:** no retries, truncation counted as failure, speed reported separately from score, paired comparisons with `compare`.
+- **Standard library only**, Python 3.10+.
+
+## Requirements
+
+- Python 3.10+
+- A backend, either:
+  - [Unsloth Studio](https://github.com/unslothai/unsloth) running locally with its API enabled (`unsloth studio --api-only`), the default, or
+  - a plain [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` binary (see [Running without Unsloth](#running-without-unsloth))
+- A GPU with enough VRAM for the models you want to test (the tuner enforces a VRAM cap you choose)
+
+## Quick start
+
+```bash
+git clone https://github.com/f2l2pe/local-llm-bench.git
+cd local-llm-bench
+
+cp config.example.json config.json      # then set "api_key" (and "unsloth_bin" if needed)
+python bench.py status                  # checks the server and shows the loaded model
+
+# add a model (repo = Hugging Face GGUF repo, quant must exist in its file list)
+python bench.py add-model --tag my_model_q4 --repo org/Repo-GGUF --quant Q4_K_M --offload moe
+
+python pipeline.py --only my_model_q4 --phase 1    # tune load settings
+python pipeline.py --only my_model_q4 --phase 2    # run the suite
+python bench.py leaderboard
+```
+
+Windows PowerShell: use `Copy-Item config.example.json config.json`. Helper scripts: `scripts/start_server.{sh,ps1}` and `scripts/run_all.{sh,ps1}` (tune and run the whole roster).
+
+### Running without Unsloth
+
+The benchmark can drive a plain `llama-server` instead. It starts, restarts and stops the server itself.
+
+```bash
+python bench.py --backend llamacpp run --tag my_model --tune-file tune/my_model.json
+python pipeline.py --backend llamacpp --phase both       # tune + run the roster
+```
+
+Or set it once in `config.json` (`"backend": "llamacpp"`) or `BENCH_BACKEND=llamacpp`. Settings live under `llamacpp`:
+
+| Key | Meaning |
+| --- | --- |
+| `bin` | Path to `llama-server` (or `LLAMA_SERVER_BIN`). Default: looked up on `PATH`. |
+| `port` | Port to serve on. Default 8080. |
+| `manage` | `true` (default): the benchmark launches and relaunches the server with each tuned config. `false`: attach to a server you already started; load settings are not applied, so tuning is meaningless in this mode. |
+| `extra_args` | Extra flags appended to every launch. |
+| `load_timeout` | Seconds to wait for the model to load (includes `-hf` downloads). Default 900. |
+
+Roster entries work unchanged (`repo` + `quant` become `-hf repo:quant`). For a local file, put its path in `repo` or load it with `-m` via `extra_args`.
+
+Differences from Unsloth:
+- Tuning maps to `-ngl`, `--n-cpu-moe`, `-ctk/-ctv`, `-c`, `-t`. MTP speculative modes are Unsloth-only and skipped; `ngram` maps to `--spec-type ngram-mod`.
+- VRAM is measured per process on Windows (any GPU vendor, via performance counters), otherwise from `nvidia-smi` or `rocm-smi` as the increase over the pre-launch baseline. If none is available the VRAM cap cannot be enforced and a tune result may exceed it.
+- The server log is written to `logs/llama-server.log` (gitignored).
+- Results record `"backend"` in their meta line. Scores from different backends use the same suite version but different sampling stacks, so compare them with care.
+
+### Configuration
+
+| Setting | Where | Notes |
+| --- | --- | --- |
+| API key | `config.json` `api_key` or `UNSLOTH_API_KEY` | No default; never commit it. |
+| Server URL | `config.json` `base_url` or `UNSLOTH_BASE_URL` | Default `http://127.0.0.1:8888/v1`. |
+| Config path | `UNSLOTH_BENCH_CONFIG` | Default `./config.json`. |
+| Backend | `config.json` `backend`, `BENCH_BACKEND`, or `--backend` | `unsloth` (default) or `llamacpp`. |
+| llama-server binary | `llamacpp.bin` or `LLAMA_SERVER_BIN` | Only for the `llamacpp` backend. |
+| Unsloth binary | `config.json` `unsloth_bin` or `UNSLOTH_BIN` | Only needed for auto-start; otherwise found on `PATH`. |
+| Model roster | `models.json`, `--models FILE`, or `BENCH_MODELS` | Falls back to `models.example.json`. |
+| VRAM cap | `models.json` `vram_cap_mib` or `UNSLOTH_VRAM_CAP_MIB` | Default 12250 MiB. Pick 2-4 GiB below your card's VRAM. |
+
+## Choosing models
+
+The roster is a JSON file you own (`models.json`, gitignored). Use `python bench.py add-model ...`, or edit it by hand. See [docs/adding-models.md](docs/adding-models.md) for fields and examples, and `models.example.json` for a starting point. Check with `python bench.py list-models`.
+
+### Using an AI coding agent
+
+[AGENTS.md](AGENTS.md) tells agents how to onboard you. They check the server, ask about your GPU, and either add the models you name or offer a pick-list from `models.example.json` or your own repo and quant. Point your agent at this repo and say "set up the benchmark".
+
+## Tasks (suite v4, 12 tasks)
+
+`roles` marks which model roles a task runs under: `1` = general/coding model, `2` = fast plan executor.
+
+| Task | Kind | Description | Tests | Roles |
+| --- | --- | --- | ---: | --- |
+| `intervalmap` | `code` | write code | 13 | 1, 2 |
+| `retryqueue_bugfix` | `code` | fix 5 planted bugs | 10 | 1, 2 |
+| `ledger_agent` | `agent` | multi-turn agent via `run_local.py` (unseeded) | 10 | 1, 2 |
+| `ttl_cache` | `code` | write code | 11 | 1, 2 |
+| `expr_eval` | `code` | recursive-descent parser | 12 | 1, 2 |
+| `toposort` | `code` | graph algorithm | 12 | 1, 2 |
+| `limiter_bugfix` | `code` | fix planted bugs | 10 | 1, 2 |
+| `table_spec` | `code` | exact-format spec following | 10 | 1, 2 |
+| `semver` | `code` | SemVer 2.0 precedence | 12 | 1, 2 |
+| `exec_plan_agent` | `plan_exec` | execute a checked-in step plan in the mini scenario-editor repo (`tint`) | 9 | 1, 2 |
+| `exec_plan_wiring` | `plan_exec` | same repo, undo/wiring plan | 9 | 1, 2 |
+| `make_plan_agent` | `plan_make` | author a step plan, graded structurally | 5 | 1 |
+
+Kinds: `code` = write or patch one module, graded by hidden unit tests; `agent` = multi-turn tool-calling in a workspace via `scripts/run_local.py`; `plan_exec` = follow a plan inside a pre-seeded mini repo; `plan_make` = write the plan itself. Task text lives in `tasks.py`; `plan_exec`/`plan_make` fixtures and graders live in `realworld.py`. Every task runs with `max_tokens=8192`. Full contract: [docs/spec.md](docs/spec.md).
+
+## Usage
+
+```bash
+python bench.py status
+python bench.py probe                                  # quick tok/s + VRAM probe
+
+# Default: ~10 min budget. Every task runs once, then the task with the fewest samples runs next
+# until the next sample would exceed the budget. Sample i of a task uses seed = --seed + i.
+python bench.py run --tag my_model_q4
+python bench.py run --tag my_model_q4 --budget-min 5
+python bench.py run --tag my_model_q4 --repeats 3      # fixed samples per task, ignores budget
+python bench.py run --tag quick --tasks ttl_cache,semver --repeats 2
+
+python bench.py leaderboard                            # score + 95% CI, solved%, trunc%, speed
+python bench.py leaderboard --exclude-truncated --sort speed
+python bench.py compare tagA tagB                      # paired bootstrap: A > B / B > A / no significant difference
+```
+
+Example leaderboard output (illustrative values, not real results):
+
+```
+| Tag          | Model / Quant            | Score (mean, 95% CI) | Pass@1 | Solved% | Trunc% | n  |
+| model_a_q4   | org/Model-A-GGUF Q4_K_M  | 0.82 [0.76, 0.88]    | ...    | 58%     | 2%     | 36 |
+| model_b_q3   | org/Model-B-GGUF IQ3_XXS | 0.74 [0.67, 0.81]    | ...    | 44%     | 6%     | 36 |
+```
+
+## Two-phase workflow
+
+1. **Phase 1, speed tuning** (`bench.py tune`): staged coordinate search under `--vram-cap-mib` across offload (`n_cpu_moe` for MoE, `gpu_layers` for dense), `cache_type_kv` (`q4_0,q8_0,f16`), `speculative_type` (`none,ngram,mtp,mtp+ngram`), `spec_draft_n_max` (`2,3,4`), `load_mode` (`mmap,auto`) and `threads`. Saves `tune/<tag>.json` with a `best_payload`.
+2. **Phase 2, task suite** (`bench.py run --tune-file tune/<tag>.json`): loads `best_payload` and runs the suite.
+
+`pipeline.py` runs both phases for every roster entry (`--only TAG,...`, `--priority`, `--phase 1|2|both`, `--list`).
+
+Raw samples go to `results/<tag>.jsonl` (one meta line, then one line per sample). Generated code and agent workspaces go to `runs/<tag>/<task>/s<i>/`. These directories are gitignored.
+
+## Methodology
+
+- **Score** = mean over tasks of the mean per-sample pass rate (partial credit; each task weighs equally). CI = 95% percentile bootstrap, resampling within each task.
+- **Solved%** = share of samples passing every test. **Trunc%** = samples that hit `max_tokens` (counted as failures; `--exclude-truncated` shows the score without them).
+- **Speed** is reported separately (median decode and prompt tok/s from server timings) and never mixed into the score.
+- **Compare** with `compare`, not by eye: if the paired CI contains 0, the difference is noise.
+- No retries on wrong answers. `ledger_agent` timeouts are tagged `infra_timeout` (`--exclude-infra` drops them).
+- Any change to a prompt, hidden test, or test count **must** bump `suite.SUITE_VERSION`. The meta line in `results/*.jsonl` records it and the leaderboard only shows matching versions.
+- Known limit: `run_local.py` has no seed option, so `ledger_agent` is not seed-controlled.
+
+## Hardware notes
+
+- On Windows (WDDM), going over physical VRAM spills to shared memory and can halve decode speed. Keep resident VRAM comfortably under the card's capacity with `vram_cap_mib`.
+- Split GGUF repos load via the HF repo id plus `gguf_variant` (not raw file paths). With `mtp+ngram` speculative decoding on a multi-shard repo, make sure every shard is present in the snapshot directory.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -q
+python -m unittest scripts.test_run_local
+```
+
+## Contributing and license
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [GPL-3.0](LICENSE).

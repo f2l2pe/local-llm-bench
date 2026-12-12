@@ -1,0 +1,28 @@
+# AGENTS.md
+
+Guide for AI coding agents working in this repo. Humans: see [README.md](README.md).
+
+## What this is
+A seeded, time-budgeted benchmark for local GGUF models served by Unsloth Studio. Python 3.10+, stdlib only.
+Layout: `bench.py` (CLI), `pipeline.py` (batch tune + run), `roster.py` (models.json), `backends.py` (Unsloth / llama.cpp backend), `suite.py`/`tasks.py`/`realworld.py` (tasks and hidden tests), `scripts/run_local.py` (agent runner for agent tasks), `docs/` (spec, adding models).
+
+## Onboarding a user (do this first)
+0. **Ask which backend**: Unsloth Studio (default) or plain llama.cpp (`llama-server`).
+   - Unsloth: run `python bench.py status`. If the server is unreachable, ask the user to start it (`scripts/start_server.*`). If the API key is missing, tell them to copy `config.example.json` to `config.json` and fill in `api_key` (or export `UNSLOTH_API_KEY`). Never invent or print keys.
+   - llama.cpp: ask for the path to `llama-server` (or check `PATH`) and set `"backend": "llamacpp"` and `llamacpp.bin` in `config.json` (or pass `--backend llamacpp`). No API key is needed. The benchmark starts and stops the server itself; MTP speculative modes are skipped.
+1. Confirm connectivity: `python bench.py status` for Unsloth; for llama.cpp the server only runs during a command, so skip this and go to step 2.
+2. Ask for the GPU and its VRAM. Suggest `vram_cap_mib` about 2-4 GiB below it.
+3. Run `python bench.py list-models` to show the current roster.
+4. **Choose models.**
+   - If the user named models, add each one.
+   - Otherwise present a choice with `ask_question` (multi-select, or plain text if unavailable): the entries in `models.example.json` that plausibly fit their VRAM, plus "enter my own Hugging Face repo and quant". Add only what they pick.
+5. For each model, confirm `repo`, `quant` (it must exist in the repo's GGUF file list; verify, don't guess), `offload` (`moe` for MoE, `layers` for dense) and `role` (1 general, 2 fast plan executor), then run:
+   `python bench.py add-model --tag <tag> --repo <org/repo> --quant <quant> --offload <moe|layers> [--role 2] [--priority]`
+6. Tune, then run: `python pipeline.py --only <tag> --phase 1`, then `--phase 2`. Finish with `python bench.py leaderboard`. Tuning and runs take a long time, so tell the user before starting them.
+
+## Rules
+- Keep `config.json`, `models.json`, `results/`, `tune/`, `runs/` out of git (they are gitignored).
+- Changing any prompt, hidden test, or test count requires bumping `suite.SUITE_VERSION`.
+- Don't add dependencies. Don't retry wrong answers; scores must stay comparable.
+- Before finishing a change: `python -m unittest discover -s tests -q` and `python -m unittest scripts.test_run_local`.
+- Grep before opening large files (`bench.py`, `tasks.py`, `suite.py`, `scripts/run_local.py` are big); read line ranges.
