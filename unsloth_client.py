@@ -54,6 +54,7 @@ def load_config(config_path: Path | None = None, backend: str | None = None) -> 
         "presets": cfg.get("presets") or {},
         "backend": cfg.get("backend"),
         "llamacpp": cfg.get("llamacpp") or {},
+        "openai": cfg.get("openai") or {},
         "config_path": str(path),
     }
 
@@ -284,13 +285,16 @@ def chat_complete(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    if top_k is not None:
+    # Strict OpenAI-compatible servers reject unknown keys (HTTP 400), so llama.cpp-only keys are
+    # sent to the openai backend only when the config opts in (openai.send_llamacpp_params).
+    llamacpp_keys_ok = _BACKEND is None or getattr(_BACKEND, "name", None) != "openai" or bool(getattr(_BACKEND, "extra_sampling", False))
+    if top_k is not None and llamacpp_keys_ok:
         payload["top_k"] = top_k
-    if min_p is not None:
+    if min_p is not None and llamacpp_keys_ok:
         payload["min_p"] = min_p
     if presence_penalty is not None:
         payload["presence_penalty"] = presence_penalty
-    if reasoning_effort is not None:
+    if reasoning_effort is not None and llamacpp_keys_ok:
         payload["reasoning_effort"] = reasoning_effort
     if seed is not None:
         payload["seed"] = seed

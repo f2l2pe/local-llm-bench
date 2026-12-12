@@ -13,7 +13,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import backends
 import roster
+import unsloth_client as uc
 
 # The model roster lives in models.json (see models.example.json and docs/adding-models.md).
 
@@ -30,6 +32,9 @@ def _run(cmd: list[str], what: str) -> int:
 
 
 def phase1(tag: str, repo: str, quant: str, axis: str, args: argparse.Namespace) -> int:
+    if args.backend == "openai":
+        print(f"[skip] {tag}: Phase 1 tuning is not applicable for openai backend", flush=True)
+        return 0
     print(f"\n=== PHASE 1 (tune) {tag} ===", flush=True)
     cmd = [
         sys.executable, "-u", "bench.py", "tune",
@@ -68,25 +73,28 @@ def phase1(tag: str, repo: str, quant: str, axis: str, args: argparse.Namespace)
 
 
 def phase2(tag: str, args: argparse.Namespace, role: int = 1) -> int:
-    tune_file = TUNE_DIR / f"{tag}.json"
-    if not tune_file.exists():
-        print(f"[skip] {tag}: missing {tune_file}", flush=True)
-        return 0
-    data = json.loads(tune_file.read_text(encoding="utf-8"))
-    if not data.get("best_payload"):
-        print(f"[skip] {tag}: no working best_payload in {tune_file}", flush=True)
-        return 0
+    tune_file = None
+    if args.backend != "openai":  # openai: the server's loaded model is used; no tune file
+        tune_file = TUNE_DIR / f"{tag}.json"
+        if not tune_file.exists():
+            print(f"[skip] {tag}: missing {tune_file}", flush=True)
+            return 0
+        data = json.loads(tune_file.read_text(encoding="utf-8"))
+        if not data.get("best_payload"):
+            print(f"[skip] {tag}: no working best_payload in {tune_file}", flush=True)
+            return 0
     print(f"\n=== PHASE 2 (run) {tag} ===", flush=True)
     cmd = [
         sys.executable, "-u", "bench.py", "run",
         "--tag", tag,
-        "--tune-file", str(tune_file),
         "--seed", str(args.seed),
         "--temp", str(args.temp),
         "--role", str(role),
         "--min-samples", str(args.min_samples),
         "--stop-below", str(args.stop_below),
     ]
+    if tune_file is not None:
+        cmd.extend(["--tune-file", str(tune_file)])
     if args.no_early_stop:
         cmd.append("--no-early-stop")
     if args.reasoning_effort is not None:
@@ -109,7 +117,7 @@ def phase2(tag: str, args: argparse.Namespace, role: int = 1) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Two-phase local LLM benchmark driver.")
     ap.add_argument("--models", default=None, help="Roster JSON (default: $BENCH_MODELS, models.json, else models.example.json)")
-    ap.add_argument("--backend", choices=["unsloth", "llamacpp"], default=None, help="Inference backend (default: config.json / $BENCH_BACKEND / unsloth)")
+    ap.add_argument("--backend", choices=list(backends.BACKENDS), default=None, help="Inference backend (default: config.json / $BENCH_BACKEND / unsloth)")
     ap.add_argument("--list", action="store_true", help="Print the model roster and exit")
     ap.add_argument("--phase", default="both", choices=["1", "2", "both"])
     ap.add_argument("--only", default="", help="Comma-separated tags to run")
@@ -139,8 +147,11 @@ def main() -> None:
     ap.add_argument("--no-early-stop", action="store_true")
     ap.add_argument("--no-leaderboard", action="store_true", help="Skip the final leaderboard (review plans first)")
     args = ap.parse_args()
-    if args.backend:  # bench.py subprocesses inherit this
-        os.environ["BENCH_BACKEND"] = args.backend
+    try:  # resolve once so phase1/phase2 see the effective backend; bench.py subprocesses inherit it
+        args.backend = backends.resolve_backend_name(uc.load_config(backend=args.backend), args.backend)
+    except ValueError as exc:
+        raise SystemExit(f"[error] {exc}")
+    os.environ["BENCH_BACKEND"] = args.backend
 
     try:
         ros = roster.load(args.models)
@@ -161,6 +172,12 @@ def main() -> None:
         raise SystemExit(f"[error] unknown tags: {', '.join(sorted(unknown))} (see --list)")
     if args.priority:
         models = [m for m in models if m["priority"]]
+    if args.backend == "openai" and len(models) > 1:
+        # Every tag would run against the one model the external server has loaded; one at a time.
+        raise SystemExit(
+            "[error] openai backend runs one loaded model at a time; pass --only <tag> "
+            "(or --priority with a single priority tag) instead of multi-tag runs."
+        )
     models.sort(key=lambda m: not m["priority"])
     failures: list[str] = []
     if args.phase in ("1", "both"):

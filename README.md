@@ -68,7 +68,7 @@ Differences from Unsloth:
 | API key | `config.json` `api_key` or `UNSLOTH_API_KEY` | No default; never commit it. |
 | Server URL | `config.json` `base_url` or `UNSLOTH_BASE_URL` | Default `http://127.0.0.1:8888/v1`. |
 | Config path | `UNSLOTH_BENCH_CONFIG` | Default `./config.json`. |
-| Backend | `config.json` `backend`, `BENCH_BACKEND`, or `--backend` | `unsloth` (default) or `llamacpp`. |
+| Backend | `config.json` `backend`, `BENCH_BACKEND`, or `--backend` | `unsloth` (default), `llamacpp`, or `openai` (unmanaged; config under `openai`, env `OPENAI_BASE_URL`/`OPENAI_API_KEY`/`OPENAI_MODEL`; `model: null` auto-detects via `GET {base_url}/models`). |
 | llama-server binary | `llamacpp.bin` or `LLAMA_SERVER_BIN` | Only for the `llamacpp` backend. |
 | Unsloth binary | `config.json` `unsloth_bin` or `UNSLOTH_BIN` | Only needed for auto-start; otherwise found on `PATH`. |
 | Model roster | `models.json`, `--models FILE`, or `BENCH_MODELS` | Falls back to `models.example.json`. |

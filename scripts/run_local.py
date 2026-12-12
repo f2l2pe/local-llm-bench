@@ -35,6 +35,8 @@ MAX_LESSONS_LINES = 25
 # Optional token-usage log; disabled unless LOCAL_USAGE_LOG is set.
 # BENCH_BACKEND=llamacpp: talk to a plain llama-server (no /api/inference/* management endpoints).
 LLAMACPP = (os.environ.get("BENCH_BACKEND") or "").lower() == "llamacpp"
+# BENCH_BACKEND=openai: any OpenAI-compatible server the user runs; unmanaged (never started or loaded here).
+OPENAI_COMPAT = (os.environ.get("BENCH_BACKEND") or "").lower() == "openai"
 LOCAL_USAGE_LOG_PATH = Path(os.environ["LOCAL_USAGE_LOG"]) if os.environ.get("LOCAL_USAGE_LOG") else None
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".mypy_cache", ".pytest_cache"}
@@ -334,7 +336,7 @@ def server_root(base_url: str) -> str:
 
 def is_server_reachable(base_url: str, api_key: str, timeout: int = 3) -> bool:
     """Probe server reachability without spawning anything."""
-    if LLAMACPP:
+    if LLAMACPP or OPENAI_COMPAT:
         try:
             api_request(base_url, api_key, "/models", payload=None, timeout=timeout)
             return True
@@ -421,6 +423,8 @@ def ensure_server_running(
     """Ensure Unsloth API is reachable, starting headless `unsloth studio --api-only` if needed."""
     if is_server_reachable(base_url, api_key):
         return False
+    if OPENAI_COMPAT:
+        raise RuntimeError(f"OpenAI-compatible server is not reachable at {base_url} (the openai backend is unmanaged; start it yourself).")
     if LLAMACPP:
         raise RuntimeError(f"llama-server is not reachable at {base_url} (the benchmark starts it; check logs/).")
     if not auto_start:
@@ -635,7 +639,14 @@ def fetch_models(base_url: str, api_key: str, timeout: int) -> list[dict[str, An
 
 
 def fetch_inference_status(base_url: str, api_key: str, timeout: int) -> dict[str, Any]:
-    """Return active model status from Unsloth GET /api/inference/status (llama.cpp: /props)."""
+    """Return active model status from Unsloth GET /api/inference/status (llama.cpp: /props; openai: /models)."""
+    if OPENAI_COMPAT:
+        try:
+            ids = [m.get("id") for m in fetch_models(base_url, api_key, timeout) if isinstance(m, dict) and m.get("id")]
+        except (RuntimeError, OSError):
+            return {}
+        model = os.environ.get("OPENAI_MODEL") or (ids[0] if ids else None)
+        return {"active_model": model} if model else {}
     if LLAMACPP:
         try:
             props = api_request(server_root(base_url), api_key, "/props", payload=None, timeout=timeout)
@@ -700,6 +711,8 @@ def load_preset(
     timeout: int,
 ) -> tuple[str, dict[str, Any]]:
     """Load a named preset via POST /api/inference/load and wait until ready."""
+    if OPENAI_COMPAT:
+        raise RuntimeError("openai backend is unmanaged: presets cannot load models. Load the model in the external server.")
     target_model = preset_cfg["model_path"]
     target_variant = preset_cfg.get("gguf_variant")
     try:
@@ -1761,6 +1774,10 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, dict[
     cfg = load_config()
     default_url = os.environ.get("UNSLOTH_API_URL") or os.environ.get("LOCAL_LLM_URL") or cfg.get("base_url", "http://127.0.0.1:8888/v1")
     default_key = os.environ.get("UNSLOTH_API_KEY") or os.environ.get("LOCAL_LLM_API_KEY") or cfg.get("api_key", "")
+    if OPENAI_COMPAT and not (os.environ.get("UNSLOTH_API_URL") or os.environ.get("LOCAL_LLM_URL")):
+        oc = cfg.get("openai") or {}
+        default_url = os.environ.get("OPENAI_BASE_URL") or oc.get("base_url") or "http://127.0.0.1:8080/v1"
+        default_key = os.environ.get("OPENAI_API_KEY") or oc.get("api_key") or "none"
 
     parser = argparse.ArgumentParser(description="Execute a local LLM plan via OpenAI-compatible tool calling.")
     parser.add_argument("--check", action="store_true", help="List server models, active status, presets, and task profiles, then exit.")

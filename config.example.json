@@ -9,6 +9,12 @@
     "extra_args": [],
     "load_timeout": 900
   },
+  "openai": {
+    "base_url": "http://127.0.0.1:8080/v1",
+    "api_key": "none",
+    "model": null,
+    "send_llamacpp_params": false
+  },
   "auto_start": true,
   "unsloth_bin": "",
   "startup_timeout": 45,

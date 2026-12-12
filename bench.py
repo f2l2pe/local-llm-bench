@@ -477,7 +477,17 @@ def cmd_probe(args: argparse.Namespace, cfg: dict) -> int:
     return 0
 
 
+def _refuse_unmanaged(cfg: dict, cmd: str) -> int | None:
+    """The openai backend cannot load models, so Phase 1 (tune/sweep) is refused up front."""
+    if cfg.get("backend") == "openai":
+        print("openai backend is unmanaged; skip Phase 1 and run bench.py --backend openai run --tag <tag> directly")
+        return 2
+    return None
+
+
 def cmd_sweep(args: argparse.Namespace, cfg: dict) -> int:
+    if (rc := _refuse_unmanaged(cfg, "sweep")) is not None:
+        return rc
     n_cpu_values = [int(x.strip()) for x in args.n_cpu_moe.split(",") if x.strip()]
     spec_values = [x.strip() for x in args.spec.split(",") if x.strip()]
 
@@ -538,6 +548,8 @@ def cmd_sweep(args: argparse.Namespace, cfg: dict) -> int:
 
 def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
     """Phase 1: granular coupled search for the fastest load config under the VRAM cap."""
+    if (rc := _refuse_unmanaged(cfg, "tune")) is not None:
+        return rc
     axis = args.offload_axis
     offload_grid = (
         [int(x.strip()) for x in args.offload_grid.split(",") if x.strip()]
@@ -1037,6 +1049,13 @@ def _infra_error_sample(task: suite.Task, exc: Exception, wall_s: float) -> dict
 
 
 def cmd_run(args: argparse.Namespace, cfg: dict) -> int:
+    if cfg.get("backend") == "openai" and (getattr(args, "tune_file", None) or getattr(args, "preset", None)):
+        print(
+            "[error] openai backend is unmanaged: --tune-file and --preset cannot load models. "
+            "Load the model in the external server and run without them.",
+            file=sys.stderr,
+        )
+        return 2
     run_local_path = Path(args.run_local)
     tune_config = None
     if getattr(args, "tune_file", None):
@@ -1189,16 +1208,21 @@ def cmd_leaderboard(args: argparse.Namespace, _cfg: dict) -> int:
 def cmd_compare(args: argparse.Namespace, _cfg: dict) -> int:
     rdir = Path(args.results_dir)
     loaded = {}
+    backends_used = {}
     for tag in (args.tag_a, args.tag_b):
         path = rdir / f"{tag}.jsonl"
         if not path.exists():
             raise SystemExit(f"Missing {path}")
-        loaded[tag] = filter_samples(load_result(path)[1], args.exclude_truncated, args.exclude_infra)
+        meta, samples = load_result(path)
+        backends_used[tag] = meta.get("backend") or "unsloth"  # files written before the field existed are unsloth
+        loaded[tag] = filter_samples(samples, args.exclude_truncated, args.exclude_infra)
     a, b = loaded[args.tag_a], loaded[args.tag_b]
     res = stats.paired_compare(a, b)
     sa, sb = stats.summarize(a), stats.summarize(b)
     print(f"A = {args.tag_a}: {sa['score'] * 100:.1f}% (n={sa['n']})")
     print(f"B = {args.tag_b}: {sb['score'] * 100:.1f}% (n={sb['n']})")
+    if backends_used[args.tag_a] != backends_used[args.tag_b]:
+        print(f"Warning: comparing results from different backends: {args.tag_a}={backends_used[args.tag_a]} vs {args.tag_b}={backends_used[args.tag_b]}")
     print(
         f"Paired delta (A-B) over {res['tasks']} tasks: {res['delta'] * 100:+.1f} pts "
         f"[{res['lo'] * 100:+.1f}, {res['hi'] * 100:+.1f}] -> {res['verdict']}"

@@ -24,7 +24,8 @@ from pathlib import Path
 
 import unsloth_client as uc
 
-BACKENDS = ("unsloth", "llamacpp")
+BACKENDS = ("unsloth", "llamacpp", "openai")
+DEFAULT_OPENAI_BASE_URL = "http://127.0.0.1:8080/v1"
 ROOT = Path(__file__).resolve().parent
 LOG_DIR = ROOT / "logs"
 
@@ -318,6 +319,70 @@ class LlamaCppBackend:
         }
 
 
+# ----------------------------------------------------------------------------- openai backend
+class OpenAIBackend:
+    """Unmanaged OpenAI-compatible server (Ollama, vLLM, LM Studio, ...).
+
+    Never launches, stops, or loads models. It only reads `/models` for status; chat goes through
+    `unsloth_client.chat_complete`.
+    """
+
+    name = "openai"
+
+    def __init__(self, base_url: str, api_key: str = "none", model: str | None = None, extra_sampling: bool = False):
+        # Normalize so `/v1/models` is hit exactly once, whatever the config looks like.
+        base = (base_url or DEFAULT_OPENAI_BASE_URL).strip().rstrip("/")
+        if not base.endswith("/v1"):
+            base += "/v1"
+        self.base_url = base
+        self.api_key = api_key or "none"
+        self.model = model or None
+        # llama.cpp-only sampling keys (top_k, min_p, reasoning_effort) are sent only when opted in.
+        self.extra_sampling = bool(extra_sampling)
+
+    # -- lifecycle: this backend is unmanaged; nothing is ever started, stopped, or restarted.
+    def start(self) -> None:
+        return None
+
+    def stop(self) -> None:
+        return None
+
+    def restart(self) -> None:
+        return None
+
+    def _headers(self) -> dict:
+        return {} if self.api_key == "none" else {"Authorization": f"Bearer {self.api_key}"}
+
+    def list_models(self, timeout: int = 5) -> list[str]:
+        req = urllib.request.Request(f"{self.base_url}/models", headers=self._headers())
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+        return [m["id"] for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+
+    def status(self) -> dict:
+        """Status in the shape `unsloth_client.extract_status_meta` understands."""
+        try:
+            ids = self.list_models()
+        except (urllib.error.URLError, OSError, ValueError):
+            return {"status": "unreachable", "backend": "openai"}
+        model = self.model or (ids[0] if ids else None)
+        return {
+            "status": "ready" if model else "no_models",
+            "model_identifier": model,
+            "gguf_variant": None,
+            "resident_mib": None,
+            "gpu_weights_mib": None,
+            "host_weights_mib": None,
+            "backend": "openai",
+        }
+
+    def load(self, payload: dict, timeout: int | None = None) -> dict:
+        raise RuntimeError(
+            "The openai backend is unmanaged: bench.py cannot load models. "
+            "Load the model in the external server, set openai.model (or OPENAI_MODEL) if needed, and rerun."
+        )
+
+
 # ----------------------------------------------------------------------------- selection
 _ACTIVE: LlamaCppBackend | None = None
 
@@ -330,6 +395,25 @@ def configure(cfg: dict, override: str | None = None) -> str:
     if name == "unsloth":
         uc.set_backend(None)
         _ACTIVE = None
+        return name
+    if name == "openai":
+        oc = cfg.get("openai") or {}
+        base = os.environ.get("OPENAI_BASE_URL") or oc.get("base_url") or DEFAULT_OPENAI_BASE_URL
+        key = os.environ.get("OPENAI_API_KEY") or oc.get("api_key") or "none"
+        model = os.environ.get("OPENAI_MODEL") or oc.get("model") or None
+        be = OpenAIBackend(base, key, model, extra_sampling=bool(oc.get("send_llamacpp_params")))
+        _ACTIVE = None
+        uc.set_backend(be)
+        cfg["base_url"] = be.base_url
+        cfg["api_key"] = be.api_key
+        cfg["openai_model"] = be.model
+        # Resolved section (read by scripts/run_local.py); unsloth/llamacpp settings stay untouched.
+        cfg["openai"] = {"base_url": be.base_url, "api_key": be.api_key, "model": be.model,
+                         "send_llamacpp_params": be.extra_sampling}
+        os.environ["BENCH_BACKEND"] = "openai"
+        os.environ["UNSLOTH_BASE_URL"] = be.base_url
+        os.environ["UNSLOTH_API_URL"] = be.base_url  # read by scripts/run_local.py
+        os.environ["UNSLOTH_API_KEY"] = be.api_key
         return name
     be = LlamaCppBackend(cfg.get("llamacpp"))
     _ACTIVE = be
