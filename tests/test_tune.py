@@ -1,0 +1,562 @@
+"""Focused unit tests for the Phase 1 tuner improvements."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import bench  # noqa: E402
+import pipeline  # noqa: E402
+
+CFG = {"base_url": "http://x/v1", "api_key": "k", "backend": "unsloth"}
+
+
+def _response(decode: float = 50.0, prompt: float | None = 300.0) -> dict:
+    return {
+        "content": "```python\npass\n```", "code": "pass", "tokens": 100,
+        "prompt_tokens": 20, "wall_s": 1.0, "tps": decode, "prompt_tps": prompt,
+        "reasoning_chars": 0, "finish_reason": "stop", "truncated": False,
+    }
+
+
+def _args(*extra: str) -> tuple[object, str]:
+    td = tempfile.mkdtemp()
+    argv = [
+        "tune", "--model", "org/m", "--quant", "Q", "--tag", "t",
+        "--offload-axis", "moe", "--kv-levels", "q8_0", "--spec-modes", "none",
+        "--load-modes", "mmap", "--threads", "6", "--probes", "1",
+        "--max-refine-passes", "0", "--showdown-probes", "1", "--tune-dir", td,
+        *extra,
+    ]
+    return bench.build_parser().parse_args(argv), td
+
+
+def _read(td: str, tag: str = "t") -> dict:
+    return json.loads((Path(td) / f"{tag}.json").read_text(encoding="utf-8"))
+
+
+def _run_tune(args, load, chat=None, *, status=None, cpu_count=None):
+    def recording_load(base_url, api_key, payload, timeout=180):
+        return load(base_url, api_key, payload, timeout)
+
+    patches = [
+        mock.patch.object(bench.uc, "load_model", recording_load),
+        mock.patch.object(bench.uc, "get_status", status or (lambda *a, **k: {})),
+        mock.patch.object(bench.uc, "chat_complete", chat or (lambda *a, **k: _response())),
+    ]
+    if cpu_count is not None:
+        patches.append(mock.patch.object(bench.os, "cpu_count", return_value=cpu_count))
+    with patches[0], patches[1], patches[2]:
+        if cpu_count is None:
+            return bench.cmd_tune(args, CFG)
+        with patches[3]:
+            return bench.cmd_tune(args, CFG)
+
+
+class TestOffloadGrid(unittest.TestCase):
+    def test_explicit_offload_grid_skips_binary_search(self):
+        loads: list[int] = []
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            moe = payload.get("n_cpu_moe", 0)
+            loads.append(moe)
+            return {"model_identifier": "org/m", "resident_mib": 10000, "n_cpu_moe": moe}
+
+        args, td = _args("--offload-grid", "12,8,10")
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            rc = bench.cmd_tune(args, CFG)
+
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        grid_rows = [r for r in data["rows"] if r["stage"] == "offload"]
+        self.assertEqual([r["n_cpu_moe"] for r in grid_rows], [8, 10, 12])
+        self.assertFalse([r for r in data["rows"] if r["stage"] == "offload_bs"])
+        # No offload value outside the provided grid was ever loaded.
+        self.assertEqual(sorted(set(loads)), [8, 10, 12])
+
+
+class TestFullGpuProbeFallback(unittest.TestCase):
+    def test_full_gpu_load_ok_but_probe_ooms_falls_back(self):
+        state = {"moe": 0}
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            state["moe"] = payload.get("n_cpu_moe", 0)
+            return {
+                "model_identifier": "org/m",
+                "resident_mib": 11000,  # load always fits
+                "n_cpu_moe": state["moe"],
+            }
+
+        def fake_status(*a, **k):
+            # generation on full GPU spikes past the cap
+            memo = 13000 if state["moe"] == 0 else 9000
+            return {"model_identifier": "org/m", "resident_mib": memo}
+
+        calls: list[dict] = []
+        real = bench.find_min_fitting_offload
+
+        def spy(*a, **kw):
+            calls.append(dict(kw))
+            return real(*a, **kw)
+
+        # No grid: exercise the binary-search path.
+        args, td = _args()
+        with mock.patch.object(bench, "find_min_fitting_offload", side_effect=spy), \
+             mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", fake_status), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            rc = bench.cmd_tune(args, CFG)
+
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        self.assertEqual(data["best"]["n_cpu_moe"], 1)
+        self.assertTrue(any(c.get("check_full") is False for c in calls), calls)
+
+
+class TestLoadErrorHandling(unittest.TestCase):
+    def test_persistent_non_vram_load_error_retries_once_then_raises(self):
+        calls: list[tuple[int, bool]] = []
+
+        def ev(val, bypass_cache=False):
+            calls.append((val, bypass_cache))
+            return {"status": "load_error", "error": "connection reset by peer"}
+
+        with self.assertRaises(RuntimeError):
+            bench.find_min_fitting_offload(ev, 1, 64, "moe")
+        self.assertEqual(calls, [(0, False), (0, True)])
+
+    def test_transient_error_recovers_on_retry(self):
+        calls: list[tuple[int, bool]] = []
+
+        def ev(val, bypass_cache=False):
+            calls.append((val, bypass_cache))
+            if bypass_cache:
+                return {"status": "ok"}
+            return {"status": "load_error", "error": "temporary hiccup"}
+
+        self.assertEqual(bench.find_min_fitting_offload(ev, 1, 64, "moe"), 0)
+        self.assertEqual(calls, [(0, False), (0, True)])
+
+
+class TestGenerationPeakVram(unittest.TestCase):
+    def test_post_probe_peak_over_cap_marks_over_vram(self):
+        def fake_load(base_url, api_key, payload, timeout=180):
+            return {"model_identifier": "org/m", "resident_mib": 10000, "n_cpu_moe": 4}
+
+        args, td = _args("--offload-grid", "4", "--vram-cap-mib", "12250")
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status",
+                               lambda *a, **k: {"model_identifier": "org/m", "resident_mib": 13000}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            rc = bench.cmd_tune(args, CFG)
+
+        self.assertEqual(rc, 1)  # no config survived the cap
+        data = _read(td)
+        row = [r for r in data["rows"] if r["stage"] == "offload"][-1]
+        self.assertEqual(row["status"], "over_vram")
+        self.assertIsNone(row["turn_s"])
+        self.assertEqual(row["load_resident_mib"], 10000)
+        self.assertEqual(row["post_probe_resident_mib"], 13000)
+        self.assertEqual(row["resident_mib"], 13000)
+
+
+class TestDenseThreadSweep(unittest.TestCase):
+    def test_dense_layers_partial_offload_runs_thread_sweep(self):
+        def fake_load(base_url, api_key, payload, timeout=180):
+            return {
+                "model_identifier": "org/m",
+                "resident_mib": 10000,
+                "gpu_layers": payload.get("gpu_layers", 99),
+            }
+
+        def fake_chat(*a, **k):
+            extra = last_payload[-1].get("llama_extra_args") or []
+            th = int(extra[extra.index("-t") + 1]) if "-t" in extra else 6
+            return _response(decode=40.0 + th)
+
+        last_payload: list[dict] = []
+
+        def recording_load(base_url, api_key, payload, timeout=180):
+            last_payload.append(payload)
+            return fake_load(base_url, api_key, payload, timeout)
+
+        td = tempfile.mkdtemp()
+        args = bench.build_parser().parse_args([
+            "tune", "--model", "org/dense", "--quant", "Q", "--tag", "d",
+            "--offload-axis", "layers", "--offload-grid", "30",
+            "--kv-levels", "q8_0", "--spec-modes", "none", "--load-modes", "mmap",
+            "--probes", "1", "--max-refine-passes", "0", "--showdown-probes", "1",
+            "--tune-dir", td,
+        ])
+        with mock.patch.object(bench.uc, "load_model", recording_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", fake_chat), \
+             mock.patch.object(bench.os, "cpu_count", return_value=16):
+            rc = bench.cmd_tune(args, CFG)
+
+        self.assertEqual(rc, 0)
+        data = _read(td, "d")
+        self.assertTrue([r for r in data["rows"] if r["stage"] == "threads"])
+        self.assertLess(data["best"]["gpu_layers"], 99)
+
+
+class TestMeasureProbeObjective(unittest.TestCase):
+    def test_turn_s_uses_mid_context_rate_without_short_dilution(self):
+        calls: list[tuple[int, str]] = []
+
+        def fake_run_probe(cfg, model_id, max_tokens, temp, reasoning_effort,
+                           seed=None, prompt=bench.PROBE_PROMPT, **kw):
+            calls.append((max_tokens, prompt))
+            if prompt == bench.MID_CONTEXT_PROMPT:
+                return {"tps": 5.0, "prompt_tps": 400.0, "wall_s": 25.0, "tokens": 128}, {}
+            if max_tokens <= 96:  # warmup
+                return {"tps": 10.0, "prompt_tps": 100.0, "wall_s": 0.5, "tokens": 32}, {}
+            return {"tps": 80.0, "prompt_tps": 200.0, "wall_s": 4.8, "tokens": 384}, {}
+
+        with mock.patch.object(bench, "_run_probe", side_effect=fake_run_probe):
+            res = bench._measure_probe(
+                CFG, "m", probes=2, max_tokens=384, temp=0.2,
+                reasoning_effort=None, seed=1000,
+            )
+
+        self.assertEqual(res["decode_tps"], 80.0)
+        self.assertEqual(res["short_prompt_tps"], 200.0)
+        self.assertEqual(res["mid_prompt_tps"], 400.0)
+        self.assertEqual(res["prompt_tps"], 400.0)
+        expected = round(2048 / 400.0 + 768 / 80.0, 3)
+        self.assertEqual(res["turn_s"], expected)
+        # Warmup now asks for up to 96 tokens rather than 32.
+        self.assertEqual(calls[0][0], 96)
+
+
+class TestRefinement(unittest.TestCase):
+    def test_refinement_reclaims_offload_after_kv_change_and_stops(self):
+        def fake_load(base_url, api_key, payload, timeout=180):
+            moe = payload.get("n_cpu_moe", 0)
+            kv = payload.get("cache_type_kv", "q4_0")
+            limit = 4 if kv == "q8_0" else 2
+            return {
+                "model_identifier": "org/m",
+                "resident_mib": 10000 if moe >= limit else 13000,
+                "n_cpu_moe": moe,
+            }
+
+        def fake_chat(*a, **k):
+            pl = last_payload[-1]
+            moe = pl.get("n_cpu_moe", 0)
+            kv = pl.get("cache_type_kv", "q4_0")
+            table = {
+                (4, "q8_0"): 50.0, (4, "q4_0"): 60.0,
+                (3, "q4_0"): 65.0, (2, "q4_0"): 70.0,
+            }
+            return _response(decode=table.get((moe, kv), 40.0))
+
+        last_payload: list[dict] = []
+
+        def recording_load(base_url, api_key, payload, timeout=180):
+            last_payload.append(payload)
+            return fake_load(base_url, api_key, payload, timeout)
+
+        td = tempfile.mkdtemp()
+        args = bench.build_parser().parse_args([
+            "tune", "--model", "org/m", "--quant", "Q", "--tag", "r",
+            "--offload-axis", "moe", "--kv-levels", "q8_0,q4_0", "--allow-q4-kv",
+            "--spec-modes", "none", "--load-modes", "mmap", "--threads", "6",
+            "--probes", "1", "--vram-cap-mib", "12250",
+            "--max-refine-passes", "2", "--showdown-probes", "1", "--tune-dir", td,
+        ])
+        with mock.patch.object(bench.uc, "load_model", recording_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", fake_chat):
+            rc = bench.cmd_tune(args, CFG)
+
+        self.assertEqual(rc, 0)
+        data = _read(td, "r")
+        self.assertEqual(data["best"]["n_cpu_moe"], 2)
+        self.assertEqual(data["best"]["kv"], "q4_0")
+        refine = [r for r in data["rows"] if r["stage"] == "refine_offload"]
+        self.assertTrue(refine)
+        # Refinement halts after a stable pass instead of re-evaluating forever.
+        self.assertLessEqual(len(refine), 20)
+
+
+class TestShowdown(unittest.TestCase):
+    def test_showdown_remeasures_top_k_and_picks_lowest_turn(self):
+        counts: dict[int, int] = {}
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            return {
+                "model_identifier": "org/m",
+                "resident_mib": 10000,
+                "n_cpu_moe": payload.get("n_cpu_moe", 0),
+            }
+
+        def fake_chat(*a, **k):
+            moe = loaded[-1]
+            counts[moe] = counts.get(moe, 0) + 1
+            initial = counts[moe] <= 3  # warmup + 1 probe + mid, then showdown
+            if moe == 2:
+                return _response(decode=60.0 if initial else 40.0)
+            return _response(decode=50.0 if initial else 55.0)
+
+        loaded: list[int] = []
+
+        def recording_load(base_url, api_key, payload, timeout=180):
+            loaded.append(payload.get("n_cpu_moe", 0))
+            return fake_load(base_url, api_key, payload, timeout)
+
+        args, td = _args("--offload-grid", "2,4", "--showdown-top-k", "2",
+                         "--showdown-probes", "3")
+        with mock.patch.object(bench.uc, "load_model", recording_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", fake_chat):
+            rc = bench.cmd_tune(args, CFG)
+
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        showdown = [r for r in data["rows"] if r["stage"] == "showdown"]
+        self.assertEqual(len(showdown), 2)
+        self.assertEqual(data["best"]["n_cpu_moe"], 4)  # 55 tok/s beats 40 after re-measure
+        self.assertEqual(data["best"]["decode_tps"], 55.0)
+
+
+class TestResume(unittest.TestCase):
+    def _make_loads(self):
+        loads: list[int] = []
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            loads.append(payload.get("n_cpu_moe", 0))
+            return {"model_identifier": "org/m", "resident_mib": 10000,
+                    "n_cpu_moe": payload.get("n_cpu_moe", 0)}
+
+        return loads, fake_load
+
+    def test_resume_restores_matching_rows_and_skips_work(self):
+        loads, fake_load = self._make_loads()
+        args, td = _args("--offload-grid", "8,10")
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        self.assertTrue(loads)
+        # Seed the resumable checkpoint from the completed tune file.
+        out = Path(td) / "t.json"
+        (Path(td) / "t.partial.json").write_text(out.read_text(encoding="utf-8"), encoding="utf-8")
+
+        loads.clear()
+        args2, _ = _args("--offload-grid", "8,10", "--resume")
+        args2.tune_dir = td
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            self.assertEqual(bench.cmd_tune(args2, CFG), 0)
+        self.assertEqual(loads, [], "resumed rows should not be re-evaluated")
+
+    def test_resume_ignores_rows_when_probe_sig_differs(self):
+        loads, fake_load = self._make_loads()
+        args, td = _args("--offload-grid", "8")
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        out = Path(td) / "t.json"
+        data = json.loads(out.read_text(encoding="utf-8"))
+        data["probe_sig"]["seed"] = 9999  # incompatible run
+        (Path(td) / "t.partial.json").write_text(json.dumps(data), encoding="utf-8")
+
+        loads.clear()
+        args2, _ = _args("--offload-grid", "8", "--resume")
+        args2.tune_dir = td
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            self.assertEqual(bench.cmd_tune(args2, CFG), 0)
+        self.assertTrue(loads, "a mismatched checkpoint must not suppress evaluation")
+
+
+class TestTunerImprovements(unittest.TestCase):
+    def test_refine_offload_does_not_skip_intermediate_values(self):
+        def load(_u, _k, payload, timeout=180):
+            moe = payload.get("n_cpu_moe", 0)
+            kv = payload.get("cache_type_kv", "q8_0")
+            if kv == "q8_0" and moe < 4:
+                resident = 13000
+            else:
+                resident = 10000
+            return {"model_identifier": "org/m", "resident_mib": resident, "n_cpu_moe": moe}
+
+        last = {}
+        def chat(*_a, **_kw):
+            moe = last.get("n_cpu_moe", 0)
+            kv = last.get("cache_type_kv", "q8_0")
+            rates = {(4, "q8_0"): 50, (4, "q4_0"): 60,
+                     (3, "q4_0"): 65, (2, "q4_0"): 80, (1, "q4_0"): 75}
+            return _response(rates.get((moe, kv), 40))
+        def rec_load(u, k, payload, timeout=180):
+            last.update(payload)
+            return load(u, k, payload, timeout)
+        args, td = _args("--offload-grid", "4", "--kv-levels", "q8_0,q4_0",
+                         "--allow-q4-kv", "--max-refine-passes", "1")
+        with mock.patch.object(bench.uc, "load_model", rec_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", chat):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        data = _read(td)
+        rows = [r for r in data["rows"] if r["stage"] == "refine_offload"]
+        self.assertIn(2, [r["n_cpu_moe"] for r in rows])
+        self.assertEqual(data["best"]["n_cpu_moe"], 2)
+
+    def test_layers_full_gpu_skips_98_97_and_no_duplicate_showdown(self):
+        args, td = _args("--offload-axis", "layers", "--offload-grid", "99",
+                         "--max-refine-passes", "1", "--showdown-top-k", "3",
+                         "--showdown-probes", "2", "--probes", "1")
+        with mock.patch.object(bench.uc, "load_model", lambda *a, **k: {
+                "model_identifier": "org/m", "resident_mib": 10000}), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        rows = _read(td)["rows"]
+        self.assertFalse([r for r in rows if r.get("gpu_layers") in (97, 98)])
+        showdown = [r for r in rows if r["stage"] == "showdown"]
+        self.assertEqual(len({r["gpu_layers"] for r in showdown}), len(showdown))
+
+    def test_refine_spec_skips_dead_mtp_and_showdown_excludes_it(self):
+        args, td = _args("--offload-grid", "4", "--spec-modes", "none,mtp",
+                         "--max-refine-passes", "1", "--showdown-top-k", "3",
+                         "--showdown-probes", "2")
+        last = {}
+        def load(_u, _k, payload, timeout=180):
+            last.update(payload)
+            moe = payload.get("n_cpu_moe", 0)
+            spec = payload.get("speculative_type", "none")
+            return {"model_identifier": "org/m", "resident_mib": 10000,
+                    "n_cpu_moe": moe}
+        def chat(*_a, **_kw):
+            spec = last.get("speculative_type", "none")
+            return _response(90 if "mtp" in spec else 50)
+        with mock.patch.object(bench.uc, "load_model", load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", chat):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        data = _read(td)
+        self.assertFalse([r for r in data["rows"] if r["stage"] == "refine_spec" and "mtp" in r["spec"]])
+        self.assertEqual(data["best"]["spec"], "none")
+
+    def test_refine_spec_runs_draft_n_when_mtp_wins(self):
+        args, td = _args("--offload-grid", "4", "--spec-modes", "none,mtp",
+                         "--draft-n", "2,3,4", "--max-refine-passes", "1")
+        last = {}
+        def load(_u, _k, payload, timeout=180):
+            last.update(payload)
+            moe = payload.get("n_cpu_moe", 0)
+            spec = payload.get("speculative_type", "none")
+            resident = 10500 + (500 if "mtp" in spec else 0)
+            return {"model_identifier": "org/m", "resident_mib": resident, "n_cpu_moe": moe}
+        def chat(*_a, **_kw):
+            moe = last.get("n_cpu_moe", 0)
+            spec = last.get("speculative_type", "none")
+            dn = last.get("spec_draft_n_max") or 0
+            rate = 55 if moe == 4 else 65
+            if "mtp" in spec:
+                rate = 45 if moe == 4 else {2: 75, 3: 85, 4: 110}.get(dn, 85)
+            return _response(rate)
+        with mock.patch.object(bench.uc, "load_model", load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", chat):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        data = _read(td)
+        self.assertTrue([r for r in data["rows"] if r["stage"] == "refine_draft_n"])
+        self.assertEqual(data["best"]["spec"], "mtp")
+        self.assertEqual(data["best"]["draft_n"], 4)
+
+    def test_refine_threads_sets_threads_batch_when_stage4_skipped(self):
+        args, td = _args("--offload-grid", "0", "--max-refine-passes", "1", "--threads", "")
+        last = {}
+        def load(_u, _k, payload, timeout=180):
+            last.update(payload)
+            moe = payload.get("n_cpu_moe", 0)
+            return {"model_identifier": "org/m", "resident_mib": 10000, "n_cpu_moe": moe}
+        def chat(*_a, **_kw):
+            moe = last.get("n_cpu_moe", 0)
+            return _response(40 if moe == 0 else 50)
+        with mock.patch.object(bench.uc, "load_model", load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", chat), \
+             mock.patch.object(bench.os, "cpu_count", return_value=16):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        rows = [r for r in _read(td)["rows"] if r["stage"] == "refine_threads"]
+        self.assertTrue([r for r in rows if r.get("threads_batch") == 14])
+        self.assertTrue(all(r["threads_batch"] == 14 for r in rows))
+
+    def test_probe_around_extends_on_prefill_cliff(self):
+        args, td = _args("--max-offload", "16")
+        last = {}
+        def load(_u, _k, payload, timeout=180):
+            last.update(payload)
+            moe = payload.get("n_cpu_moe", 0)
+            resident = 13000 if moe < 8 else 10000 - moe * 10
+            return {"model_identifier": "org/m", "resident_mib": resident, "n_cpu_moe": moe}
+        def chat(*_a, **_kw):
+            moe = last.get("n_cpu_moe", 0)
+            prompt = {8: 200, 9: 200, 10: 600, 11: 700}.get(moe, 500)
+            return _response(50, prompt)
+        with mock.patch.object(bench.uc, "load_model", load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", chat):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        data = _read(td)
+        rows = [r for r in data["rows"] if r["stage"] == "offload"]
+        self.assertIn(11, [r["n_cpu_moe"] for r in rows])
+        self.assertEqual(data["best"]["n_cpu_moe"], 10)
+
+    def test_showdown_prefers_f16_within_1pct(self):
+        args, td = _args("--offload-grid", "4", "--kv-levels", "q8_0,f16",
+                         "--showdown-top-k", "2", "--showdown-probes", "2")
+        last = {}
+        counts = {"q8_0": 0, "f16": 0}
+        def load(_u, _k, payload, timeout=180):
+            last.update(payload)
+            return {"model_identifier": "org/m", "resident_mib": 10000,
+                    "n_cpu_moe": payload.get("n_cpu_moe", 0)}
+        def chat(*_a, **_kw):
+            kv = last.get("cache_type_k", last.get("cache_type_kv", "q8_0"))
+            counts[kv] = counts.get(kv, 0) + 1
+            rate = 50.5 if kv == "q8_0" else 50.0
+            return _response(rate)
+        with mock.patch.object(bench.uc, "load_model", load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", chat):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        self.assertEqual(_read(td)["best"]["kv"], "f16")
+
+    def test_pipeline_forwards_resume_and_tune_flags(self):
+        args = Namespace(
+            backend="unsloth", ctx=8192, temp=0.2, seed=1000,
+            reasoning_effort=None, offload_grid=None, max_offload=None,
+            allow_q4_kv=False, kv_levels=None, spec_modes=None, draft_n=None,
+            load_modes=None, threads=None, threads_batch=None, vram_cap_mib=None,
+            probes=None, top_p=None, top_k=None, min_p=None, presence_penalty=None,
+            resume=True, max_refine_passes=1, showdown_top_k=2, showdown_probes=3,
+            long_prefill_probe=True, quality_gate=True,
+        )
+        captured = {}
+        with mock.patch.object(pipeline, "_run", side_effect=lambda cmd, _what: captured.setdefault("cmd", cmd) or 0):
+            pipeline.phase1("t", "org/m", "Q", "moe", args)
+        cmd = captured["cmd"]
+        for flag in ("--resume", "--max-refine-passes", "--showdown-top-k",
+                     "--showdown-probes", "--long-prefill-probe", "--quality-gate"):
+            self.assertIn(flag, cmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,10 +31,22 @@ def _run(cmd: list[str], what: str) -> int:
     return proc.returncode
 
 
-def phase1(tag: str, repo: str, quant: str, axis: str, args: argparse.Namespace) -> int:
+def phase1(
+    tag: str,
+    repo: str,
+    quant: str,
+    axis: str,
+    args: argparse.Namespace,
+    yarn_orig_ctx: int | None = None,
+    max_tokens: int | None = None,
+) -> int:
     if args.backend == "openai":
         print(f"[skip] {tag}: Phase 1 tuning is not applicable for openai backend", flush=True)
         return 0
+    if yarn_orig_ctx is None:
+        yarn_orig_ctx = getattr(args, "yarn_orig_ctx", None)
+    if max_tokens is None:
+        max_tokens = getattr(args, "max_tokens", None)
     print(f"\n=== PHASE 1 (tune) {tag} ===", flush=True)
     cmd = [
         sys.executable, "-u", "bench.py", "tune",
@@ -49,12 +61,22 @@ def phase1(tag: str, repo: str, quant: str, axis: str, args: argparse.Namespace)
     ]
     if args.reasoning_effort is not None:
         cmd.extend(["--reasoning-effort", args.reasoning_effort])
+    if yarn_orig_ctx is not None:
+        cmd.extend(["--yarn-orig-ctx", str(yarn_orig_ctx)])
+    if max_tokens is not None:
+        cmd.extend(["--max-tokens", str(max_tokens)])
     if args.offload_grid is not None:
         cmd.extend(["--offload-grid", args.offload_grid])
     if getattr(args, "max_offload", None) is not None:
         cmd.extend(["--max-offload", str(args.max_offload)])
     if args.allow_q4_kv:
         cmd.append("--allow-q4-kv")
+    if getattr(args, "resume", False):
+        cmd.append("--resume")
+    if getattr(args, "long_prefill_probe", False):
+        cmd.append("--long-prefill-probe")
+    if getattr(args, "quality_gate", False):
+        cmd.append("--quality-gate")
     for flag, val in [
         ("--kv-levels", args.kv_levels),
         ("--spec-modes", args.spec_modes),
@@ -68,6 +90,9 @@ def phase1(tag: str, repo: str, quant: str, axis: str, args: argparse.Namespace)
         ("--top-k", args.top_k),
         ("--min-p", args.min_p),
         ("--presence-penalty", args.presence_penalty),
+        ("--max-refine-passes", getattr(args, "max_refine_passes", None)),
+        ("--showdown-top-k", getattr(args, "showdown_top_k", None)),
+        ("--showdown-probes", getattr(args, "showdown_probes", None)),
     ]:
         if val is not None:
             cmd.extend([flag, str(val)])
@@ -127,12 +152,20 @@ def main() -> None:
     ap.add_argument("--repeats", type=int, default=3, help="Phase 2 fixed samples per task (default 3)")
     ap.add_argument("--budget-min", type=float, default=None, help="Optional Phase 2 time budget override")
     ap.add_argument("--ctx", type=int, default=32768)
+    ap.add_argument("--yarn-orig-ctx", type=int, default=None, help="Inject YaRN only when --ctx exceeds this")
+    ap.add_argument("--max-tokens", type=int, default=None, help="Phase 1 probe token cap")
     ap.add_argument("--temp", type=float, default=0.2)
     ap.add_argument("--reasoning-effort", default=None)
     ap.add_argument("--seed", type=int, default=1000)
     ap.add_argument("--offload-grid", default=None)
     ap.add_argument("--max-offload", type=int, default=None)
     ap.add_argument("--allow-q4-kv", action="store_true")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--long-prefill-probe", action="store_true")
+    ap.add_argument("--quality-gate", action="store_true")
+    ap.add_argument("--max-refine-passes", type=int, default=None)
+    ap.add_argument("--showdown-top-k", type=int, default=None)
+    ap.add_argument("--showdown-probes", type=int, default=None)
     ap.add_argument("--kv-levels", default=None)
     ap.add_argument("--spec-modes", default=None)
     ap.add_argument("--draft-n", default=None)

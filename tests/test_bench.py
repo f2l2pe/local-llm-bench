@@ -526,6 +526,7 @@ class TestTuneGranular(unittest.TestCase):
                 "tune", "--model", "org/m", "--quant", "Q", "--tag", "bs",
                 "--offload-axis", "moe", "--kv-levels", "q8_0", "--spec-modes", "none",
                 "--load-modes", "mmap", "--threads", "6", "--probes", "2", "--tune-dir", td,
+                "--max-refine-passes", "0", "--showdown-probes", "2",
             ])
             with mock.patch.object(bench.uc, "load_model", fake_load), \
                  mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
@@ -568,6 +569,7 @@ class TestTuneGranular(unittest.TestCase):
                 "--offload-axis", "moe", "--offload-grid", "0",
                 "--kv-levels", "q8_0", "--spec-modes", "none,mtp+ngram",
                 "--load-modes", "mmap", "--threads", "6", "--probes", "1", "--tune-dir", td,
+                "--max-refine-passes", "0", "--showdown-probes", "1",
             ])
             with mock.patch.object(bench.uc, "load_model", recording_load), \
                  mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
@@ -643,7 +645,9 @@ class TestTuneGranular(unittest.TestCase):
         self.assertEqual(res["decode_tps"], 80.0)
         self.assertEqual(res["wall_s"], 4.8)
         self.assertEqual(res["mid_prompt_tps"], 400.0)
-        self.assertEqual(res["prompt_tps"], 200.0)
+        self.assertEqual(res["short_prompt_tps"], 200.0)
+        # turn_s uses the mid-context rate; short-prompt probes no longer dilute it.
+        self.assertEqual(res["prompt_tps"], 400.0)
         self.assertEqual(res["tokens"], 384)
 
     def test_max_offload_allows_large_moe_binary_search(self):
@@ -658,6 +662,7 @@ class TestTuneGranular(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             args = bench.build_parser().parse_args([
                 "tune", "--model", "org/m", "--quant", "Q", "--tag", "moe52",
+                "--vram-cap-mib", "12250",
                 "--offload-axis", "moe", "--max-offload", "64",
                 "--kv-levels", "q8_0", "--spec-modes", "none",
                 "--load-modes", "mmap", "--threads", "6", "--probes", "1", "--tune-dir", td,
@@ -699,6 +704,7 @@ class TestTuneGranular(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             args = bench.build_parser().parse_args([
                 "tune", "--model", "org/m", "--quant", "Q", "--tag", "mtpbo",
+                "--vram-cap-mib", "12250",
                 "--offload-axis", "moe", "--kv-levels", "q8_0",
                 "--spec-modes", "none,mtp+ngram", "--load-modes", "mmap",
                 "--threads", "6", "--probes", "1", "--tune-dir", td,
@@ -730,7 +736,7 @@ class TestTuneGranular(unittest.TestCase):
             threads = 6
             if "-t" in extra:
                 threads = int(extra[extra.index("-t") + 1])
-            return self._response(decode={6: 40.0, 8: 50.0, 10: 45.0, 12: 42.0}[threads])
+            return self._response(decode={6: 40.0, 7: 50.0, 10: 45.0, 14: 42.0}[threads])
 
         last_payload: list[dict] = []
 
@@ -746,16 +752,17 @@ class TestTuneGranular(unittest.TestCase):
             ])
             with mock.patch.object(bench.uc, "load_model", recording_load), \
                  mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
-                 mock.patch.object(bench.uc, "chat_complete", fake_chat):
+                 mock.patch.object(bench.uc, "chat_complete", fake_chat), \
+                 mock.patch.object(bench.os, "cpu_count", return_value=16):
                 rc = bench.cmd_tune(args, {"base_url": "http://x/v1", "api_key": "k"})
 
             self.assertEqual(rc, 0)
             data = json.loads((Path(td) / "threads.json").read_text(encoding="utf-8"))
-            self.assertEqual(data["best"]["threads"], 8)
-            self.assertEqual(data["best"]["threads_batch"], 12)
+            self.assertEqual(data["best"]["threads"], 7)
+            self.assertEqual(data["best"]["threads_batch"], 14)
             extra = data["best_payload"]["llama_extra_args"]
-            self.assertEqual(extra[extra.index("-t") + 1], "8")
-            self.assertEqual(extra[extra.index("-tb") + 1], "12")
+            self.assertEqual(extra[extra.index("-t") + 1], "7")
+            self.assertEqual(extra[extra.index("-tb") + 1], "14")
             self.assertTrue([r for r in data["rows"] if r["stage"] == "threads"])
 
 
