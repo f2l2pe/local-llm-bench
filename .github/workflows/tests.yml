@@ -8,7 +8,8 @@ jobs:
         python: ["3.10", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        run: git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -19,7 +20,8 @@ jobs:
   secrets:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        run: git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
       - name: No committed keys or personal paths
         run: |
           if git grep -nIE 'sk-[A-Za-z0-9-]{16,}|hf_[A-Za-z0-9]{20,}|C:\\Users\\[A-Za-z]' -- . ':!.github'; then
