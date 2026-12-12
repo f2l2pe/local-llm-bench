@@ -4,12 +4,13 @@ Guide for AI coding agents working in this repo. Humans: see [README.md](README.
 
 ## What this is
 A seeded, time-budgeted benchmark for local GGUF models served by Unsloth Studio. Python 3.10+, stdlib only.
-Layout: `bench.py` (CLI), `pipeline.py` (batch tune + run), `roster.py` (models.json), `backends.py` (Unsloth / llama.cpp backend), `suite.py`/`tasks.py`/`realworld.py` (tasks and hidden tests), `scripts/run_local.py` (agent runner for agent tasks), `docs/` (spec, adding models).
+Layout: `bench.py` (CLI), `pipeline.py` (batch tune + run), `roster.py` (models.json), `backends.py` (Unsloth / llama.cpp / OpenAI-compatible backends), `suite.py`/`tasks.py`/`realworld.py` (tasks and hidden tests), `scripts/run_local.py` (agent runner for agent tasks), `docs/` (spec, adding models).
 
 ## Onboarding a user (do this first)
-0. **Ask which backend**: Unsloth Studio (default) or plain llama.cpp (`llama-server`).
+0. **Ask which backend**: Unsloth Studio (default), plain llama.cpp (`llama-server`), or an already-running OpenAI-compatible server (`openai`).
    - Unsloth: run `python bench.py status`. If the server is unreachable, ask the user to start it (`scripts/start_server.*`). If the API key is missing, tell them to copy `config.example.json` to `config.json` and fill in `api_key` (or export `UNSLOTH_API_KEY`). Never invent or print keys.
    - llama.cpp: ask for the path to `llama-server` (or check `PATH`) and set `"backend": "llamacpp"` and `llamacpp.bin` in `config.json` (or pass `--backend llamacpp`). No API key is needed. The benchmark starts and stops the server itself; MTP speculative modes are skipped.
+   - OpenAI-compatible (`--backend openai`): ask for `base_url` (default `http://127.0.0.1:8080/v1`) and optional `model` / `api_key`, set `"backend": "openai"` and `openai.*` in `config.json` (or `OPENAI_BASE_URL` / `OPENAI_MODEL` / `OPENAI_API_KEY`), verify with `python bench.py --backend openai status` and `probe`, then skip Phase 1 (`tune`) and run `python bench.py --backend openai run --tag <tag>` directly.
 1. Confirm connectivity: `python bench.py status` for Unsloth; for llama.cpp the server only runs during a command, so skip this and go to step 2.
 2. Ask for the GPU and its VRAM. Suggest `vram_cap_mib` about 2-4 GiB below it.
 3. Run `python bench.py list-models` to show the current roster.

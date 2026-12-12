@@ -35,7 +35,9 @@ Use `--models FILE` (or `BENCH_MODELS`) to point at a different roster.
 
 ## Backend note
 
-The same roster works with both backends. With `--backend llamacpp`, `repo` + `quant` become `llama-server -hf repo:quant` (downloaded on first use). To use a local GGUF file, set `repo` to the file path.
+The same roster works with `unsloth` and `llamacpp`. With `--backend llamacpp`, `repo` + `quant` become `llama-server -hf repo:quant` (downloaded on first use). To use a local GGUF file, set `repo` to the file path.
+
+With `--backend openai`, the server is unmanaged and already has a model loaded, so `repo` and `quant` are not used to load models; `tag` and `role` still control result naming and task filtering when running via `pipeline.py --backend openai --only <tag>`.
 
 ## For AI agents
 

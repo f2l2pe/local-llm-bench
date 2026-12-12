@@ -11,8 +11,9 @@ A seeded, time-budgeted coding benchmark for local GGUF models served by [Unslot
 
 - Python 3.10+
 - A backend, either:
-  - [Unsloth Studio](https://github.com/unslothai/unsloth) running locally with its API enabled (`unsloth studio --api-only`), the default, or
-  - a plain [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` binary (see [Running without Unsloth](#running-without-unsloth))
+  - [Unsloth Studio](https://github.com/unslothai/unsloth) running locally with its API enabled (`unsloth studio --api-only`), the default,
+  - a plain [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` binary (see [Running without Unsloth](#running-without-unsloth)), or
+  - any already-running OpenAI-compatible server (`--backend openai`; see [OpenAI-compatible servers](#openai-compatible-servers))
 - A GPU with enough VRAM for the models you want to test (the tuner enforces a VRAM cap you choose)
 
 ## Quick start
@@ -60,6 +61,30 @@ Differences from Unsloth:
 - VRAM is measured per process on Windows (any GPU vendor, via performance counters), otherwise from `nvidia-smi` or `rocm-smi` as the increase over the pre-launch baseline. If none is available the VRAM cap cannot be enforced and a tune result may exceed it.
 - The server log is written to `logs/llama-server.log` (gitignored).
 - Results record `"backend"` in their meta line. Scores from different backends use the same suite version but different sampling stacks, so compare them with care.
+
+### OpenAI-compatible servers
+
+To benchmark a server you manage yourself (Strata, Ollama, vLLM, LM Studio, or an externally launched `llama-server`), use `--backend openai` (or `"backend": "openai"` in `config.json` / `BENCH_BACKEND=openai`).
+
+```bash
+python bench.py --backend openai status
+python bench.py --backend openai probe
+python bench.py --backend openai run --tag my_model
+```
+
+Settings live under `openai` in `config.json` (or environment variables):
+
+| Key | Env override | Meaning |
+| --- | --- | --- |
+| `base_url` | `OPENAI_BASE_URL` | Endpoint URL (`http://127.0.0.1:8080/v1` by default; `/v1` is appended if omitted). |
+| `api_key` | `OPENAI_API_KEY` | Bearer token (`"none"` omits the `Authorization` header). |
+| `model` | `OPENAI_MODEL` | Model id sent in `/v1/chat/completions`. When `null`/unset, auto-detected from `GET {base_url}/models` (`data[0].id`). |
+| `send_llamacpp_params` | — | `false` (default): omit llama.cpp-only sampling fields (`top_k`, `min_p`, `reasoning_effort`) so strict servers don't return HTTP 400/422. Set `true` when the server accepts them. |
+
+Because the `openai` backend is unmanaged (it never starts, stops, or loads models):
+- Phase 1 (`bench.py tune` / `sweep`) and `bench.py run --tune-file` / `--preset` are refused with exit code 2.
+- `pipeline.py --backend openai` skips Phase 1 and runs Phase 2 against the currently loaded model (pass `--only <tag>` when benchmarking a single loaded model).
+- `bench.py compare` prints a warning when comparing tags recorded under different backends.
 
 ### Configuration
 

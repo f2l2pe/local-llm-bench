@@ -55,12 +55,10 @@ Roles: 1 = general/coding model, 2 = fast plan executor. `tasks_for_role(role)` 
 2. **Run** (`bench.py run --tune-file tune/<tag>.json`): the suite against `best_payload`.
 
 ## Backends
-- **Unsloth Studio** (default): loads models via its /api/inference/* API.
-- **llama.cpp** (--backend llamacpp): ackends.py launches llama-server per load payload (-hf repo:quant or -m file), polls /health, and stops it at exit. MTP speculation is Unsloth-only. Resident VRAM comes from a best-effort probe (Windows per-process counters, 
-vidia-smi, 
-ocm-smi); without one the VRAM cap is not enforced.
-- **OpenAI-compatible** (--backend openai): any server already running locally (Strata, Ollama, vLLM, LM Studio). Unmanaged: nothing is started, stopped, or loaded, so `tune`/`sweep` (Phase 1) and `--tune-file`/`--preset` are refused. Settings live under `openai` in `config.json` (`base_url`, `api_key`, `model`, `send_llamacpp_params`), overridable via `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL`. When `model` is `null` or empty, status queries `GET {base_url}/models` and uses `data[0]["id"]`.
-- Results record the backend in their meta line.
+- **Unsloth Studio** (default): loads models via its `/api/inference/*` API.
+- **llama.cpp** (`--backend llamacpp`): `backends.py` launches `llama-server` per load payload (`-hf repo:quant` or `-m file`), polls `/health`, and stops it at exit. MTP speculation is Unsloth-only. Resident VRAM comes from a best-effort probe (Windows per-process counters, `nvidia-smi`, `rocm-smi`); without one the VRAM cap is not enforced.
+- **OpenAI-compatible** (`--backend openai`): any server already running locally (Strata, Ollama, vLLM, LM Studio). Unmanaged: nothing is started, stopped, or loaded, so `tune`/`sweep` (Phase 1) and `--tune-file`/`--preset` are refused. Settings live under `openai` in `config.json` (`base_url`, `api_key`, `model`, `send_llamacpp_params`), overridable via `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL`. When `model` is `null` or empty, status queries `GET {base_url}/models` and uses `data[0]["id"]`.
+- Results record the backend in their meta line; `bench.py compare` warns when comparing tags across different backends (missing `meta.backend` defaults to `unsloth`).
 
 ## Out of scope
 - Training/fine-tuning, cloud providers, non-GGUF formats.
