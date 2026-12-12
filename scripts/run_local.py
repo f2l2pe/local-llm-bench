@@ -811,8 +811,17 @@ def _find_ast_grep() -> str | None:
     """Locate ast-grep binary on PATH or standard Scoop shims."""
     for name in ("ast-grep", "sg"):
         found = shutil.which(name)
-        if found:
-            return found
+        if not found:
+            continue
+        if name == "sg":
+            # On Linux, /usr/bin/sg is shadow's set-group utility, not ast-grep.
+            try:
+                ver = subprocess.run([found, "--version"], capture_output=True, text=True, timeout=5)
+                if "ast-grep" not in (ver.stdout or "").lower():
+                    continue
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+        return found
     scoop_sg = Path(r"C:\scoop\shims\ast-grep.exe")
     return str(scoop_sg) if scoop_sg.is_file() else None
 
