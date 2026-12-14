@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import backends
+import judge
 import roster
 import unsloth_client as uc
 
@@ -84,6 +85,8 @@ def phase1(
         ("--load-modes", args.load_modes),
         ("--threads", args.threads),
         ("--threads-batch", args.threads_batch),
+        ("--moe-cache-mib", getattr(args, "moe_cache_mib", None)),
+        ("--moe-cache-cpu-share", getattr(args, "moe_cache_cpu_share", None)),
         ("--vram-cap-mib", args.vram_cap_mib),
         ("--probes", args.probes),
         ("--top-p", args.top_p),
@@ -141,6 +144,22 @@ def phase2(tag: str, args: argparse.Namespace, role: int = 1) -> int:
     return _run(cmd, f"phase 2 {tag}")
 
 
+def _has_plan_samples(results_path: Path) -> bool:
+    if not results_path.is_file():
+        return False
+    for line in results_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        plan_path = row.get("plan_path")
+        if plan_path and Path(plan_path).is_file():
+            return True
+    return False
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Two-phase local LLM benchmark driver.")
     ap.add_argument("--models", default=None, help="Roster JSON (default: $BENCH_MODELS, models.json, else models.example.json)")
@@ -172,6 +191,8 @@ def main() -> None:
     ap.add_argument("--load-modes", default=None)
     ap.add_argument("--threads", default=None)
     ap.add_argument("--threads-batch", type=int, default=None)
+    ap.add_argument("--moe-cache-mib", default=None)
+    ap.add_argument("--moe-cache-cpu-share", type=float, default=None)
     ap.add_argument("--vram-cap-mib", type=int, default=None)
     ap.add_argument("--probes", type=int, default=None)
     ap.add_argument("--top-p", type=float, default=None)
@@ -227,6 +248,14 @@ def main() -> None:
         if args.no_leaderboard:
             print("\nBenchmarks done. Leaderboard skipped; review plans in runs/*/make_plan_agent first.", flush=True)
         else:
+            jcfg = judge.resolve_judge_config(uc.load_config(backend=args.backend))
+            if jcfg is not None:
+                for m in models:
+                    if _has_plan_samples(Path("results") / f"{m['tag']}.jsonl"):
+                        print(f"\n=== REVIEW {m['tag']} ===", flush=True)
+                        rv_cmd = [sys.executable, "-u", "bench.py", "review", "--tag", m["tag"]]
+                        if _run(rv_cmd, f"review {m['tag']}") != 0:
+                            failures.append(f"review:{m['tag']}")
             print("\n=== LEADERBOARD ===", flush=True)
             if _run([sys.executable, "-u", "bench.py", "leaderboard"], "leaderboard") != 0:
                 failures.append("leaderboard")

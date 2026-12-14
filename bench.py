@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import backends
+import judge
 import roster
 import stats
 import suite
@@ -24,6 +25,11 @@ ROOT_DIR = Path(__file__).resolve().parent
 PROBE_PROMPT = (
     "Write a Python 3 function `merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]` "
     "that sorts and merges overlapping or adjacent closed intervals, plus 4 concise assertions."
+)
+QUALITY_REASONING_PROMPT = (
+    "A service has 3 replicas behind a load balancer. Each replica handles up to 40 req/s "
+    "and takes 25 ms per request. Explain in 4 concise bullet points what happens at 100 req/s "
+    "and at 150 req/s, and give one concrete mitigation."
 )
 
 
@@ -238,6 +244,8 @@ def build_load_payload(
     threads: int | None = 12,
     threads_batch: int | None = None,
     yarn_orig_ctx: int | None = None,
+    moe_cache_mib: str | int | None = None,
+    moe_cache_cpu_share: float | None = None,
 ) -> dict:
     """Build a normalized `/api/inference/load` payload.
 
@@ -269,6 +277,11 @@ def build_load_payload(
         extra.extend(["-t", str(threads)])
     if threads_batch is not None:
         extra.extend(["-tb", str(threads_batch)])
+    mc = str(moe_cache_mib).strip() if moe_cache_mib is not None else ""
+    if mc and mc.lower() not in ("off", "none", "0"):
+        extra.extend(["--moe-cache-mib", mc])
+        if moe_cache_cpu_share is not None:
+            extra.extend(["--moe-cache-cpu-share", str(moe_cache_cpu_share)])
     if extra:
         payload["llama_extra_args"] = extra
     return {k: v for k, v in payload.items() if v is not None}
@@ -408,25 +421,47 @@ def _run_probe(
     return res, meta
 
 
-def _run_quality_probe(cfg: dict, model_id: str) -> bool:
-    """Generate a tiny program and run it; True only when it executes cleanly."""
+def _run_quality_probe(cfg: dict, model_id: str, *, include_reasoning: bool = False) -> dict:
+    """Gate 1 probe: generate code, run it, and check for repetition loops.
+
+    Optionally also generates a reasoning answer (for the Gate 2 judge).
+    """
+    empty = {"code_ok": False, "code_text": "", "reasoning_text": "", "reasoning_loop": False}
     try:
-        res = uc.chat_complete(
+        r1 = uc.chat_complete(
             cfg["base_url"], cfg["api_key"], model_id, PROBE_PROMPT,
-            max_tokens=512, temp=0.0, reasoning_effort=None, seed=42,
+            max_tokens=1024, temp=0.0, reasoning_effort=None, seed=42,
         )
     except Exception:
-        return False
-    code = res.get("code") or ""
-    if not code.strip():
-        return False
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", code], timeout=10, capture_output=True
-        )
-    except Exception:
-        return False
-    return proc.returncode == 0
+        return empty
+    code = (r1.get("code") or "").strip()
+    code_ok = bool(code) and not judge.has_repetition_loop(r1.get("content") or "")
+    if code_ok:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", code], timeout=10, capture_output=True
+            )
+            code_ok = proc.returncode == 0
+        except Exception:
+            code_ok = False
+    reasoning_text = ""
+    reasoning_loop = False
+    if include_reasoning:
+        try:
+            r2 = uc.chat_complete(
+                cfg["base_url"], cfg["api_key"], model_id, QUALITY_REASONING_PROMPT,
+                max_tokens=1024, temp=0.0, reasoning_effort=None, seed=42,
+            )
+            reasoning_text = (r2.get("content") or "").strip()
+            reasoning_loop = judge.has_repetition_loop(reasoning_text)
+        except Exception:
+            reasoning_text = ""
+    return {
+        "code_ok": code_ok,
+        "code_text": r1.get("content") or "",
+        "reasoning_text": reasoning_text,
+        "reasoning_loop": reasoning_loop,
+    }
 
 
 def estimated_turn_s(
@@ -559,6 +594,8 @@ def cmd_probe(args: argparse.Namespace, cfg: dict) -> int:
             threads=args.threads,
             threads_batch=args.threads_batch,
             yarn_orig_ctx=args.yarn_orig_ctx,
+            moe_cache_mib=getattr(args, "moe_cache_mib", None),
+            moe_cache_cpu_share=getattr(args, "moe_cache_cpu_share", None),
         )
         uc.load_model(cfg["base_url"], cfg["api_key"], payload)
 
@@ -620,6 +657,8 @@ def cmd_sweep(args: argparse.Namespace, cfg: dict) -> int:
                 threads=args.threads,
                 threads_batch=args.threads_batch,
                 yarn_orig_ctx=args.yarn_orig_ctx,
+                moe_cache_mib=getattr(args, "moe_cache_mib", None),
+                moe_cache_cpu_share=getattr(args, "moe_cache_cpu_share", None),
             )
             status = uc.load_model(cfg["base_url"], cfg["api_key"], payload)
             meta = uc.extract_status_meta(status)
@@ -660,6 +699,53 @@ def cmd_sweep(args: argparse.Namespace, cfg: dict) -> int:
 
 
 def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
+    """Phase 1 tune. Guarantees any managed judge llama-server is stopped on return."""
+    try:
+        return _cmd_tune_impl(args, cfg)
+    finally:
+        judge.stop_managed_judge()
+
+
+def _quality_gate_decide(
+    row: dict, c: dict, q8_probe: dict | None, q4_probe: dict, judge_cfg: dict | None,
+) -> None:
+    """Apply Gate 1 (deterministic) then Gate 2 (LLM judge) to a q4_0 candidate row."""
+    def _demote(warning: str) -> None:
+        row["status"] = "quality_failed"
+        row["warning"] = warning
+        row["turn_s"] = None
+
+    if (q8_probe and q8_probe["code_ok"] and not q4_probe["code_ok"]) or q4_probe["reasoning_loop"]:
+        _demote("quality_gate_code_failed")
+        return
+    if judge_cfg is None or q8_probe is None:
+        return
+    try:
+        c_deg = judge.check_degradation(
+            PROBE_PROMPT, q8_probe["code_text"], q4_probe["code_text"], judge_cfg=judge_cfg,
+        )
+        quality = {"code": c_deg}
+        r_deg = None
+        if q8_probe["reasoning_text"]:
+            if not q4_probe["reasoning_text"]:
+                r_deg = {"verdict": "degraded", "confidence": 1.0, "reason": "empty reasoning output"}
+            else:
+                r_deg = judge.check_degradation(
+                    QUALITY_REASONING_PROMPT, q8_probe["reasoning_text"],
+                    q4_probe["reasoning_text"], judge_cfg=judge_cfg,
+                )
+            quality["reasoning"] = r_deg
+        row["quality_judge"] = quality
+        degraded = (c_deg["verdict"] == "degraded" and c_deg["confidence"] >= 0.75) or (
+            r_deg is not None and r_deg["verdict"] == "degraded" and r_deg["confidence"] >= 0.75
+        )
+        if degraded:
+            _demote("quality_gate_degraded")
+    except Exception as exc:
+        row["warning"] = f"quality_judge_error:{type(exc).__name__}"
+
+
+def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     """Phase 1: granular coupled search for the fastest load config under the VRAM cap."""
     if (rc := _refuse_unmanaged(cfg, "tune")) is not None:
         return rc
@@ -697,9 +783,22 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
     max_t = max(2, min(16, cpu_cnt - 2))
     default_thread_sweep = sorted({max(2, int(round(max_t * f))) for f in (0.5, 0.75, 1.0)})
 
+    moe_cache_arg = getattr(args, "moe_cache_mib", None)
+    moe_cache_cpu_share = getattr(args, "moe_cache_cpu_share", None)
+    moe_cache_levels: list[str | None] = []
+    if moe_cache_arg:
+        for tok in str(moe_cache_arg).split(","):
+            v = tok.strip()
+            if not v:
+                continue
+            norm = None if v.lower() in ("off", "none", "0") else v
+            if norm not in moe_cache_levels:
+                moe_cache_levels.append(norm)
+
     rows: list[dict] = []
     seen: dict[tuple, dict] = {}
-    q8_quality_ok: bool | None = None
+    q8_baseline_probe: dict | None = None
+    judge_cfg = judge.resolve_judge_config(cfg) if getattr(args, "quality_gate", False) else None
 
     probe_sig = {
         "ctx": args.ctx,
@@ -712,6 +811,9 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
         "long_prefill_probe": args.long_prefill_probe,
         "vram_cap_mib": args.vram_cap_mib,
     }
+    if moe_cache_arg:
+        probe_sig["moe_cache_mib"] = moe_cache_arg
+        probe_sig["moe_cache_cpu_share"] = moe_cache_cpu_share
 
     def make_cfg(
         offload_val: int,
@@ -720,6 +822,8 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
         draft_n: int | None,
         load_mode: str,
         threads: int,
+        moe_cache_mib: str | None = None,
+        moe_cache_share: float | None = None,
     ) -> dict:
         n_cpu_moe = offload_val if axis == "moe" else 0
         gpu_layers = 99 if axis == "moe" else offload_val
@@ -734,6 +838,8 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
             "load_mode": load_mode,
             "threads": threads,
             "threads_batch": threads_batch,
+            "moe_cache_mib": moe_cache_mib,
+            "moe_cache_cpu_share": moe_cache_share if moe_cache_mib else None,
         }
 
     def _payload_for(c: dict) -> dict:
@@ -750,12 +856,15 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
             threads=c["threads"],
             threads_batch=c.get("threads_batch"),
             yarn_orig_ctx=getattr(args, "yarn_orig_ctx", None),
+            moe_cache_mib=c.get("moe_cache_mib"),
+            moe_cache_cpu_share=c.get("moe_cache_cpu_share"),
         )
 
     def _key(c: dict) -> tuple:
         return (
             c["n_cpu_moe"], c["gpu_layers"], c["kv"], c["spec"], c["draft_n"],
             c["load_mode"], c["threads"], c.get("threads_batch"),
+            c.get("moe_cache_mib"), c.get("moe_cache_cpu_share"),
         )
 
     def _load_key(c: dict) -> tuple:
@@ -764,10 +873,11 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
         return ("load",) + _key(c)
 
     def _label(stage: str, c: dict) -> str:
+        mc_str = f" moe_cache={c['moe_cache_mib']}" if c.get("moe_cache_mib") else ""
         return (
             f"[{stage}] kv={c['kv']} spec={c['spec']} draft_n={c['draft_n']} "
             f"moe={c['n_cpu_moe']} gl={c['gpu_layers']} load={c['load_mode']} "
-            f"t={c['threads']}/tb={c.get('threads_batch')}"
+            f"t={c['threads']}/tb={c.get('threads_batch')}{mc_str}"
         )
 
     def eval_load_only(stage: str, c: dict, *, bypass_cache: bool = False) -> dict:
@@ -822,7 +932,7 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
     def eval_candidate(stage: str, c: dict, *, probes_override: int | None = None,
                        bypass_cache: bool = False) -> dict:
         """Load + timed probes. Returns the cached row verbatim (never `None`)."""
-        nonlocal q8_quality_ok
+        nonlocal q8_baseline_probe
         key = _key(c)
         if key in seen and not bypass_cache:
             return seen[key]
@@ -902,14 +1012,12 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
                 flush=True,
             )
         if args.quality_gate and row.get("status") == "ok":
-            if c["kv"] == "q8_0" and q8_quality_ok is None:
-                q8_quality_ok = _run_quality_probe(cfg, model_id)
+            include_reasoning = judge_cfg is not None
+            if c["kv"] == "q8_0" and q8_baseline_probe is None:
+                q8_baseline_probe = _run_quality_probe(cfg, model_id, include_reasoning=include_reasoning)
             elif c["kv"] == "q4_0":
-                q4_ok = _run_quality_probe(cfg, model_id)
-                if q8_quality_ok is True and not q4_ok:
-                    row["status"] = "quality_failed"
-                    row["warning"] = "quality_gate_failed"
-                    row["turn_s"] = None
+                q4_probe = _run_quality_probe(cfg, model_id, include_reasoning=include_reasoning)
+                _quality_gate_decide(row, c, q8_baseline_probe, q4_probe, judge_cfg)
         rows.append(row)
         if not bypass_cache:
             seen[key] = row
@@ -1079,8 +1187,15 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
         row = eval_with_backoff(eval_candidate, "kv", cand, axis)
         if _better(row, best):
             best = row
+    # The Gate 2 judge is only needed for q4_0 quality checks, which all happen in the KV
+    # stage above. Free its RAM now; a later showdown re-run restarts it on demand.
+    if judge_cfg is not None:
+        judge.stop_managed_judge()
 
     # ---------------------------------------------------------- Stage 1c: speculative decoding
+    sweep = threads_list if threads_list else default_thread_sweep
+    skip_sweep = bool(threads_arg) and len(sweep) == 1 and threads_batch is None
+    eff_threads_batch = threads_batch if threads_batch is not None else max_t
     mtp_no_head = False
 
     def _eval_spec_and_draft(spec_stage: str, draft_stage: str) -> None:
@@ -1099,6 +1214,31 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
             row = eval_with_backoff(eval_candidate, spec_stage, cand, axis)
             if row.get("status") != "ok":
                 continue
+
+            backed_off_to_cpu = (
+                (axis == "moe" and row["n_cpu_moe"] > 0)
+                or (axis == "layers" and row["gpu_layers"] < 99)
+            )
+            if (
+                backed_off_to_cpu
+                and not skip_sweep
+                and row["threads"] == base_threads
+                and row.get("threads_batch") is None
+            ):
+                th_cand = make_cfg(
+                    row["offload"], row["kv"], row["spec"], row["draft_n"],
+                    row["load_mode"], sweep[0],
+                    moe_cache_mib=row.get("moe_cache_mib"),
+                    moe_cache_share=row.get("moe_cache_cpu_share"),
+                )
+                th_cand["threads_batch"] = eff_threads_batch
+                th_row = eval_candidate(spec_stage, th_cand)
+                if (
+                    th_row.get("status") == "ok"
+                    and th_row.get("turn_s") is not None
+                    and (row.get("turn_s") is None or th_row["turn_s"] < row["turn_s"])
+                ):
+                    row = th_row
 
             candidate_active = True
             if "mtp" in spec:
@@ -1138,7 +1278,7 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
                 )
                 cand["threads_batch"] = best.get("threads_batch")
                 row = eval_with_backoff(eval_candidate, draft_stage, cand, axis)
-                if _better(row, best):
+                if _better(row, best, margin=0.0):
                     best = row
 
     _eval_spec_and_draft("spec", "draft_n")
@@ -1154,10 +1294,7 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
             best = row
 
     # ---------------------------------------------------------- Stage 4: thread decoupling
-    sweep = threads_list if threads_list else default_thread_sweep
-    skip_sweep = bool(threads_arg) and len(sweep) == 1 and threads_batch is None
     has_cpu_offload = (best["n_cpu_moe"] > 0) or (axis == "layers" and best["gpu_layers"] < 99)
-    eff_threads_batch = threads_batch if threads_batch is not None else max_t
     if has_cpu_offload:
         # An explicit single --threads override means "use this" not "sweep it".
         if skip_sweep:
@@ -1170,12 +1307,28 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
                                 best["load_mode"], th)
                 cand["threads_batch"] = eff_threads_batch
                 row = eval_with_backoff(eval_candidate, "threads", cand, axis)
-                if _better(row, best):
+                if _better(row, best, margin=0.0):
                     best = row
     else:
         # 100% GPU (or dense layers-only): fixed 6 threads, no sweep.
         best["threads"] = threads_list[0] if threads_list else 6
         best["threads_batch"] = None
+
+    # ---------------------------------------------------------- Stage 4b: MoE expert GPU cache
+    if axis == "moe" and best["n_cpu_moe"] > 0 and moe_cache_levels:
+        for mc in moe_cache_levels:
+            mc_share = moe_cache_cpu_share if mc else None
+            if mc == best.get("moe_cache_mib") and mc_share == best.get("moe_cache_cpu_share"):
+                continue
+            cand = make_cfg(
+                best["offload"], best["kv"], best["spec"], best["draft_n"],
+                best["load_mode"], best["threads"],
+                moe_cache_mib=mc, moe_cache_share=mc_share,
+            )
+            cand["threads_batch"] = best.get("threads_batch")
+            row = eval_with_backoff(eval_candidate, "moe_cache", cand, axis)
+            if _better(row, best, margin=0.0):
+                best = row
 
     # ---------------------------------------------------------- Stage 5: coupled refinement
     def make_cfg_from_row(r: dict) -> dict:
@@ -1189,6 +1342,8 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
             "load_mode": r["load_mode"],
             "threads": r["threads"],
             "threads_batch": r.get("threads_batch"),
+            "moe_cache_mib": r.get("moe_cache_mib"),
+            "moe_cache_cpu_share": r.get("moe_cache_cpu_share"),
         }
 
     for _pass in range(getattr(args, "max_refine_passes", 2)):
@@ -1204,7 +1359,9 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
             if axis == "layers" and val > 99:
                 break
             cand = make_cfg(val, best["kv"], best["spec"], best["draft_n"],
-                            best["load_mode"], best["threads"])
+                            best["load_mode"], best["threads"],
+                            moe_cache_mib=best.get("moe_cache_mib"),
+                            moe_cache_share=best.get("moe_cache_cpu_share"))
             cand["threads_batch"] = best.get("threads_batch")
             row = eval_candidate("refine_offload", cand)
             if row_over_vram(row):
@@ -1231,7 +1388,9 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
                 if val < 0:
                     continue
                 cand = make_cfg(val, best["kv"], best["spec"], best["draft_n"],
-                                best["load_mode"], best["threads"])
+                                best["load_mode"], best["threads"],
+                                moe_cache_mib=best.get("moe_cache_mib"),
+                                moe_cache_share=best.get("moe_cache_cpu_share"))
                 cand["threads_batch"] = best.get("threads_batch")
                 row = eval_candidate("refine_offload", cand)
                 if (
@@ -1255,10 +1414,12 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
                     if th == best["threads"] and eff_threads_batch == best.get("threads_batch"):
                         continue
                     cand = make_cfg(best["offload"], best["kv"], best["spec"],
-                                    best["draft_n"], best["load_mode"], th)
+                                    best["draft_n"], best["load_mode"], th,
+                                    moe_cache_mib=best.get("moe_cache_mib"),
+                                    moe_cache_share=best.get("moe_cache_cpu_share"))
                     cand["threads_batch"] = eff_threads_batch
                     row = eval_with_backoff(eval_candidate, "refine_threads", cand, axis)
-                    if _better(row, best):
+                    if _better(row, best, margin=0.0):
                         best = row
 
         if _key(best) == prev_key:
@@ -1279,6 +1440,7 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
         top_k[-1] = best
 
     if args.showdown_top_k > 1 and len(top_k) > 1 and args.showdown_probes > args.probes:
+        pre_showdown_best = best
         survivors: list[dict] = []
         for r in top_k:
             row = eval_candidate(
@@ -1301,6 +1463,75 @@ def cmd_tune(args: argparse.Namespace, cfg: dict) -> int:
                 if f16_alts and f16_alts[0]["turn_s"] <= winner["turn_s"] * 1.01:
                     winner = f16_alts[0]
             best = winner
+
+            winner_family = (winner["spec"], winner["n_cpu_moe"], winner["gpu_layers"])
+            pre_family = (
+                pre_showdown_best["spec"],
+                pre_showdown_best["n_cpu_moe"],
+                pre_showdown_best["gpu_layers"],
+            )
+            if winner_family != pre_family:
+                if best["spec"] and "mtp" in best["spec"]:
+                    for dn in draft_n_list:
+                        if dn == best["draft_n"]:
+                            continue
+                        cand = make_cfg(
+                            best["offload"], best["kv"], best["spec"], dn,
+                            best["load_mode"], best["threads"],
+                            moe_cache_mib=best.get("moe_cache_mib"),
+                            moe_cache_share=best.get("moe_cache_cpu_share"),
+                        )
+                        cand["threads_batch"] = best.get("threads_batch")
+                        row = eval_with_backoff(eval_candidate, "post_draft_n", cand, axis)
+                        if _better(row, best, margin=0.0):
+                            best = row
+
+                post_cpu = (best["n_cpu_moe"] > 0) or (
+                    axis == "layers" and best["gpu_layers"] < 99
+                )
+                if post_cpu and not skip_sweep:
+                    for th in sweep:
+                        if th == best["threads"] and eff_threads_batch == best.get("threads_batch"):
+                            continue
+                        cand = make_cfg(
+                            best["offload"], best["kv"], best["spec"], best["draft_n"],
+                            best["load_mode"], th,
+                            moe_cache_mib=best.get("moe_cache_mib"),
+                            moe_cache_share=best.get("moe_cache_cpu_share"),
+                        )
+                        cand["threads_batch"] = eff_threads_batch
+                        row = eval_with_backoff(eval_candidate, "post_threads", cand, axis)
+                        if _better(row, best, margin=0.0):
+                            best = row
+
+                if axis == "moe" and best["n_cpu_moe"] > 0 and moe_cache_levels:
+                    for mc in moe_cache_levels:
+                        mc_share = moe_cache_cpu_share if mc else None
+                        if mc == best.get("moe_cache_mib") and mc_share == best.get("moe_cache_cpu_share"):
+                            continue
+                        cand = make_cfg(
+                            best["offload"], best["kv"], best["spec"], best["draft_n"],
+                            best["load_mode"], best["threads"],
+                            moe_cache_mib=mc, moe_cache_share=mc_share,
+                        )
+                        cand["threads_batch"] = best.get("threads_batch")
+                        row = eval_with_backoff(eval_candidate, "post_moe_cache", cand, axis)
+                        if _better(row, best, margin=0.0):
+                            best = row
+
+                if _key(best) != _key(winner):
+                    recheck = eval_candidate(
+                        "showdown", make_cfg_from_row(best),
+                        probes_override=args.showdown_probes, bypass_cache=True,
+                    )
+                    if (
+                        recheck.get("status") == "ok"
+                        and recheck.get("turn_s") is not None
+                        and recheck["turn_s"] < winner["turn_s"]
+                    ):
+                        best = recheck
+                    else:
+                        best = winner
 
     quality_risk = "q4_kv" if best["kv"] == "q4_0" else None
     best_payload = _payload_for(best)
@@ -1467,6 +1698,175 @@ def _infra_error_sample(task: suite.Task, exc: Exception, wall_s: float) -> dict
     }
 
 
+def review_tag(tag: str, results_dir: Path, reviews_dir: Path, judge_cfg: dict) -> dict:
+    """Score each PLAN.md from `results/<tag>.jsonl` with the judge -> `reviews/<tag>.json`."""
+    _, samples = load_result(results_dir / f"{tag}.jsonl")
+    plan_samples = [
+        s for s in samples if s.get("plan_path") and Path(s["plan_path"]).is_file()
+    ]
+    if not plan_samples:
+        raise RuntimeError(f"No plan_make samples with PLAN.md found for {tag}")
+    items: list[dict] = []
+    try:
+        for s in plan_samples:
+            plan_text = Path(s["plan_path"]).read_text(encoding="utf-8", errors="replace")
+            task = suite.TASK_BY_NAME.get(s.get("task", ""))
+            task_prompt = task.prompt if task else ""
+            res = judge.score_plan(plan_text, task_prompt, judge_cfg=judge_cfg)
+            items.append({
+                "task": s.get("task"), "seed": s.get("seed"),
+                "plan_path": s["plan_path"], **res,
+            })
+    finally:
+        judge.stop_managed_judge()
+    plan_quality = round(sum(r["score"] for r in items) / len(items), 2)
+    min_confidence = round(min(r["confidence"] for r in items), 3)
+    out = {
+        "tag": tag,
+        "plan_quality": plan_quality,
+        "min_confidence": min_confidence,
+        "needs_human_review": min_confidence < 0.70,
+        "judge_mode": judge_cfg["mode"],
+        "judge_model": judge_cfg["model"],
+        "samples": items,
+    }
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(reviews_dir / f"{tag}.json", out)
+    return out
+
+
+def _print_review(out: dict, reviews_dir: Path) -> None:
+    flag = " NEEDS_HUMAN_REVIEW" if out["needs_human_review"] else ""
+    print(
+        f"REVIEWED {out['tag']}: plan_quality={out['plan_quality']}/5 "
+        f"(min_conf={out['min_confidence']}, n={len(out['samples'])}){flag} -> "
+        f"{reviews_dir / (out['tag'] + '.json')}",
+        flush=True,
+    )
+
+
+def _split_judge_model(model: str) -> tuple[str, str | None]:
+    """Split `org/repo:QUANT` into `(org/repo, QUANT)` while leaving local paths intact."""
+    if not Path(model).is_file() and "/" in model:
+        tail = model.rsplit("/", 1)[-1]
+        if ":" in tail:
+            repo, quant = model.rsplit(":", 1)
+            return repo, quant
+    return model, None
+
+
+def _norm_model_ref(ref: object) -> str:
+    return str(ref or "").replace("\\", "/").replace("--", "/").lower()
+
+
+def _resolve_review_judge_cfg(
+    cfg: dict,
+    judge_cfg: dict,
+    *,
+    backend_override: str | None = None,
+    explicit_mode: str | None = None,
+) -> dict:
+    """Promote offline `review` / `--auto-review` to GPU when safe, falling back to CPU.
+
+    Explicit `--judge-mode llamacpp` keeps CPU mode. When `backend == "unsloth"` is
+    reachable, loads the judge model via Unsloth Studio (`mode="remote"`); otherwise
+    boots managed `llama-server` with `-ngl 99` and falls back to CPU on startup error.
+    """
+    if judge_cfg["mode"] != "llamacpp" or explicit_mode == "llamacpp":
+        return judge_cfg
+
+    try:
+        eff_backend = backends.resolve_backend_name(cfg, backend_override)
+    except ValueError:
+        eff_backend = None
+
+    if eff_backend == "unsloth" and cfg.get("base_url"):
+        try:
+            st = uc.get_status(cfg["base_url"], cfg.get("api_key", ""), timeout=5)
+            model_path, quant = _split_judge_model(judge_cfg["model"])
+            active = st.get("model_id") or st.get("active_model") or st.get("model_identifier")
+            gl = st.get("gpu_layers")
+            target_n = _norm_model_ref(model_path)
+            active_n = _norm_model_ref(active)
+            already_gpu = bool(
+                active_n
+                and (target_n == active_n or target_n in active_n or active_n in target_n)
+                and (gl is None or int(gl) != 0)
+            )
+            if not already_gpu:
+                payload = build_load_payload(
+                    model_path,
+                    quant or "",
+                    ctx=judge_cfg["ctx"],
+                    kv="q8_0",
+                    gpu_layers=99,
+                    n_cpu_moe=0,
+                    spec="none",
+                    load_mode="mmap",
+                )
+                if not quant:
+                    payload.pop("gguf_variant", None)
+                extra = list(payload.get("llama_extra_args") or [])
+                if "--reasoning" not in extra:
+                    extra.extend(["--reasoning", "off"])
+                payload["llama_extra_args"] = extra
+                print(f"[review] loading judge on Unsloth GPU: {judge_cfg['model']}", flush=True)
+                st = uc.load_model(
+                    cfg["base_url"],
+                    cfg.get("api_key", ""),
+                    payload,
+                    timeout=judge_cfg.get("load_timeout") or 300,
+                )
+            loaded_id = (
+                st.get("model_id")
+                or st.get("active_model")
+                or st.get("model_identifier")
+                or model_path
+            )
+            return {
+                **judge_cfg,
+                "mode": "remote",
+                "base_url": cfg["base_url"],
+                "api_key": cfg.get("api_key", ""),
+                "model": str(loaded_id),
+            }
+        except Exception as exc:
+            print(f"[review] Unsloth GPU judge unavailable ({exc}); trying GPU llama-server", flush=True)
+
+    gpu_cfg = {**judge_cfg, "gpu_layers": 99}
+    try:
+        print(f"[review] starting GPU llama-server judge (-ngl 99): {judge_cfg['model']}", flush=True)
+        judge.ensure_judge_ready(gpu_cfg)
+        return gpu_cfg
+    except Exception as exc:
+        judge.stop_managed_judge()
+        print(f"[review] GPU llama-server failed ({exc}); falling back to CPU (-ngl 0)", flush=True)
+        return judge_cfg
+
+
+def cmd_review(args: argparse.Namespace, cfg: dict) -> int:
+    judge_cfg = judge.resolve_judge_config(
+        cfg, mode=args.judge_mode, base_url=args.judge_url, model=args.judge_model,
+    )
+    if judge_cfg is None:
+        print(
+            "[error] judge not configured. Set judge.mode=\"llamacpp\" or judge.base_url+model "
+            "in config.json, or use JUDGE_* env vars / --judge-mode / --judge-url / --judge-model.",
+            file=sys.stderr,
+        )
+        return 2
+    judge_cfg = _resolve_review_judge_cfg(
+        cfg,
+        judge_cfg,
+        backend_override=getattr(args, "backend", None),
+        explicit_mode=args.judge_mode,
+    )
+    reviews_dir = Path(args.reviews_dir)
+    out = review_tag(args.tag, Path(args.results_dir), reviews_dir, judge_cfg)
+    _print_review(out, reviews_dir)
+    return 0
+
+
 def cmd_run(args: argparse.Namespace, cfg: dict) -> int:
     if cfg.get("backend") == "openai" and (getattr(args, "tune_file", None) or getattr(args, "preset", None)):
         print(
@@ -1609,6 +2009,28 @@ def cmd_run(args: argparse.Namespace, cfg: dict) -> int:
         f"in {time.time() - t_start:.0f}s",
         flush=True,
     )
+    if getattr(args, "auto_review", False) and any(
+        s.get("plan_path") and Path(s["plan_path"]).is_file() for s in samples
+    ):
+        judge_cfg = judge.resolve_judge_config(
+            cfg, mode=getattr(args, "judge_mode", None),
+            base_url=getattr(args, "judge_url", None), model=getattr(args, "judge_model", None),
+        )
+        if judge_cfg is None:
+            print("[auto-review] skipped: judge not configured", flush=True)
+        else:
+            reviews_dir = Path(args.results_dir).parent / "reviews"
+            try:
+                eff_judge_cfg = _resolve_review_judge_cfg(
+                    cfg,
+                    judge_cfg,
+                    backend_override=getattr(args, "backend", None),
+                    explicit_mode=getattr(args, "judge_mode", None),
+                )
+                out = review_tag(args.tag, Path(args.results_dir), reviews_dir, eff_judge_cfg)
+                _print_review(out, reviews_dir)
+            except Exception as exc:
+                print(f"[auto-review] failed: {type(exc).__name__}: {exc}", flush=True)
     return 0
 
 
@@ -1709,6 +2131,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--draft-n", type=int, default=3)
     pr.add_argument("--threads", type=int, default=12)
     pr.add_argument("--threads-batch", type=int, default=None)
+    pr.add_argument("--moe-cache-mib", default=None, help="Optional --moe-cache-mib value (e.g. auto, 2048)")
+    pr.add_argument("--moe-cache-cpu-share", type=float, default=None, help="Optional --moe-cache-cpu-share float")
     pr.add_argument("--yarn-orig-ctx", type=int, default=None, help="Inject YaRN only when --ctx exceeds this")
     pr.add_argument("--top-p", type=float, default=None)
     pr.add_argument("--top-k", type=int, default=None)
@@ -1724,6 +2148,8 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--ctx", type=int, default=32768)
     sw.add_argument("--threads", type=int, default=12)
     sw.add_argument("--threads-batch", type=int, default=None)
+    sw.add_argument("--moe-cache-mib", default=None, help="Optional --moe-cache-mib value (e.g. auto, 2048)")
+    sw.add_argument("--moe-cache-cpu-share", type=float, default=None, help="Optional --moe-cache-cpu-share float")
     sw.add_argument("--yarn-orig-ctx", type=int, default=None)
     sw.add_argument("--draft-n", type=int, default=3)
     sw.add_argument("--gpu-layers", type=int, default=99)
@@ -1751,6 +2177,8 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--load-modes", default="mmap,auto")
     tn.add_argument("--threads", default=None, help="Optional -t override/list; default sweeps 50%/75%/100% of min(16, cpu_count-2) when offloaded")
     tn.add_argument("--threads-batch", type=int, default=None, help="-tb value used with thread sweeps (default: min(16, cpu_count-2))")
+    tn.add_argument("--moe-cache-mib", default=None, help="Comma-separated --moe-cache-mib candidates when MoE-offloaded (e.g. off,auto,2048,3072)")
+    tn.add_argument("--moe-cache-cpu-share", type=float, default=None, help="Optional --moe-cache-cpu-share fraction paired with active --moe-cache-mib")
     tn.add_argument("--yarn-orig-ctx", type=int, default=None, help="Inject YaRN only when --ctx exceeds this")
     tn.add_argument("--vram-cap-mib", type=int, default=roster.load_cap_default(),
                     help="Max resident VRAM in MiB (default: models.json vram_cap_mib / $UNSLOTH_VRAM_CAP_MIB / 12250)")
@@ -1800,6 +2228,19 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--exclude-infra", action="store_true", help="Drop infra-timeout samples from the summary")
     rn.add_argument("--results-dir", default=str(ROOT_DIR / "results"))
     rn.add_argument("--run-local", default=str(uc.DEFAULT_RUN_LOCAL))
+    rn.add_argument("--auto-review", action="store_true", default=False,
+                    help="After the run, auto-score PLAN.md outputs with the judge into reviews/<tag>.json")
+    rn.add_argument("--judge-mode", default=None, choices=["llamacpp", "remote"])
+    rn.add_argument("--judge-url", default=None)
+    rn.add_argument("--judge-model", default=None)
+
+    rv = sub.add_parser("review", help="Auto-score PLAN.md outputs using a local CPU or remote judge.")
+    rv.add_argument("--tag", required=True)
+    rv.add_argument("--results-dir", default=str(ROOT_DIR / "results"))
+    rv.add_argument("--reviews-dir", default=str(ROOT_DIR / "reviews"))
+    rv.add_argument("--judge-mode", default=None, choices=["llamacpp", "remote"])
+    rv.add_argument("--judge-url", default=None)
+    rv.add_argument("--judge-model", default=None)
 
     lb = sub.add_parser("leaderboard", help="Print a Markdown comparison table of saved results.")
     lb.add_argument("--results-dir", default=str(ROOT_DIR / "results"))
@@ -1822,6 +2263,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command in ("add-model", "list-models"):
         return {"add-model": cmd_add_model, "list-models": cmd_list_models}[args.command](args, {})
+    if args.command == "review":
+        # Offline: works even when Unsloth / the main llama-server is stopped.
+        try:
+            cfg = uc.load_config(Path(args.config) if args.config else None, backend=args.backend)
+        except FileNotFoundError:
+            cfg = {}
+        return cmd_review(args, cfg)
     cfg = uc.load_config(Path(args.config) if args.config else None, backend=args.backend)
     backends.configure(cfg, args.backend)
     handlers = {

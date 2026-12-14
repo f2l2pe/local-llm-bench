@@ -557,6 +557,208 @@ class TestTunerImprovements(unittest.TestCase):
                      "--showdown-probes", "--long-prefill-probe", "--quality-gate"):
             self.assertIn(flag, cmd)
 
+    def test_moe_cache_payload_emission_and_omission(self):
+        p_on = bench.build_load_payload(
+            "org/m", "Q", moe_cache_mib="2048", moe_cache_cpu_share=0.25,
+        )
+        self.assertIn("--moe-cache-mib", p_on["llama_extra_args"])
+        self.assertIn("2048", p_on["llama_extra_args"])
+        self.assertIn("--moe-cache-cpu-share", p_on["llama_extra_args"])
+        self.assertIn("0.25", p_on["llama_extra_args"])
+
+        for disabled in (None, "off", "0", 0):
+            p_off = bench.build_load_payload(
+                "org/m", "Q", moe_cache_mib=disabled, moe_cache_cpu_share=0.25,
+            )
+            extra = p_off.get("llama_extra_args") or []
+            self.assertNotIn("--moe-cache-mib", extra)
+            self.assertNotIn("--moe-cache-cpu-share", extra)
+
+    def test_tune_stage_4b_moe_cache_backoff_and_selection(self):
+        def fake_load(_u, _k, payload, timeout=180):
+            moe = payload.get("n_cpu_moe", 0)
+            extra = payload.get("llama_extra_args") or []
+            has_cache = "--moe-cache-mib" in extra
+            # With moe_cache=2048, moe=6 is 11500 (>11450, over_vram), while moe=7 is 11400 (fits).
+            res = 10100 + (2000 if has_cache else 0) - (moe * 100)
+            return {
+                "model_identifier": "org/m",
+                "resident_mib": res,
+                "n_cpu_moe": moe,
+            }
+
+        def fake_chat(*_a, **kw):
+            # Cannot easily read payload from chat_complete, so track via closure below.
+            return _response(50.0)
+
+        last_payload: dict = {}
+        def load_and_record(u, k, payload, timeout=180):
+            last_payload.clear()
+            last_payload.update(payload)
+            return fake_load(u, k, payload, timeout)
+
+        def chat_by_cache(*_a, **_kw):
+            extra = last_payload.get("llama_extra_args") or []
+            rate = 120.0 if "--moe-cache-mib" in extra else 50.0
+            return _response(rate)
+
+        args, td = _args(
+            "--offload-grid", "6",
+            "--vram-cap-mib", "11450",
+            "--moe-cache-mib", "off,2048",
+            "--moe-cache-cpu-share", "0.2",
+        )
+        rc = _run_tune(args, load_and_record, chat_by_cache)
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        mc_rows = [r for r in data["rows"] if r["stage"] == "moe_cache"]
+        self.assertTrue(any(r["status"] == "over_vram" and r["n_cpu_moe"] == 6 for r in mc_rows))
+        self.assertEqual(data["best"]["moe_cache_mib"], "2048")
+        self.assertEqual(data["best"]["n_cpu_moe"], 7)
+        self.assertIn("--moe-cache-mib", data["best_payload"]["llama_extra_args"])
+        self.assertIn("2048", data["best_payload"]["llama_extra_args"])
+        self.assertIn("--moe-cache-cpu-share", data["best_payload"]["llama_extra_args"])
+
+    def test_pipeline_forwards_moe_cache_flags(self):
+        args = Namespace(
+            backend="unsloth", ctx=8192, temp=0.2, seed=1000,
+            reasoning_effort=None, offload_grid=None, max_offload=None,
+            allow_q4_kv=False, kv_levels=None, spec_modes=None, draft_n=None,
+            load_modes=None, threads=None, threads_batch=None,
+            moe_cache_mib="off,auto,2048", moe_cache_cpu_share=0.25,
+            vram_cap_mib=None, probes=None, top_p=None, top_k=None, min_p=None,
+            presence_penalty=None, resume=False, max_refine_passes=None,
+            showdown_top_k=None, showdown_probes=None,
+            long_prefill_probe=False, quality_gate=False,
+        )
+        captured = {}
+        with mock.patch.object(pipeline, "_run", side_effect=lambda cmd, _what: captured.setdefault("cmd", cmd) or 0):
+            pipeline.phase1("t", "org/m", "Q", "moe", args)
+        cmd = captured["cmd"]
+        self.assertIn("--moe-cache-mib", cmd)
+        self.assertIn("off,auto,2048", cmd)
+        self.assertIn("--moe-cache-cpu-share", cmd)
+        self.assertIn("0.25", cmd)
+
+    def test_backends_translate_payload_warns_missing_moe_cache(self):
+        import backends
+        payload = bench.build_load_payload("org/m", "Q", moe_cache_mib="2048")
+        flags, warns = backends.translate_payload(payload, caps={"--n-cpu-moe"})
+        self.assertIn("--moe-cache-mib", flags)
+        self.assertTrue(any("--moe-cache-mib" in w for w in warns))
+
+
+class TestPostShowdownAndMargins(unittest.TestCase):
+    def test_showdown_family_switch_runs_post_tuning(self):
+        last_payload: dict = {}
+        mtp_eval_calls = 0
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            last_payload.clear()
+            last_payload.update(payload)
+            moe = payload.get("n_cpu_moe", 0)
+            spec = payload.get("speculative_type", "none")
+            if "mtp" in spec:
+                res = 12000 if moe < 3 else 11400
+            else:
+                res = 11200 - moe * 100
+            return {
+                "model_identifier": "org/m",
+                "resident_mib": res,
+                "n_cpu_moe": moe,
+            }
+
+        def fake_chat(*_a, **kw):
+            nonlocal mtp_eval_calls
+            spec = last_payload.get("speculative_type", "none")
+            extra = last_payload.get("llama_extra_args") or []
+            dn = last_payload.get("spec_draft_n_max")
+            th = int(extra[extra.index("-t") + 1]) if "-t" in extra else 6
+            has_mc = "--moe-cache-mib" in extra
+            prompt_tps = 2000.0 if has_mc else 1000.0
+            if spec == "ngram":
+                return _response(decode=100.0, prompt=1000.0)
+            if "mtp" in spec:
+                # Only count timed probes (max_tokens > 96 and not mid-context)
+                if kw.get("max_tokens", 0) > 128:
+                    mtp_eval_calls += 1
+                # First timed eval in Stage spec (plus its mid-context/warmup): make it lose to ngram
+                if mtp_eval_calls <= 1 and th == 6 and dn == 3 and not has_mc:
+                    return _response(decode=90.0, prompt=1000.0)
+                if mtp_eval_calls <= 2 and th == 8 and dn == 3 and not has_mc:
+                    return _response(decode=91.0, prompt=1000.0)
+                base_dec = 115.0
+                if dn == 2:
+                    base_dec += 5.0
+                if th >= 12:
+                    base_dec += 10.0
+                return _response(decode=base_dec, prompt=prompt_tps)
+            return _response(decode=80.0, prompt=1000.0)
+
+        td = tempfile.mkdtemp()
+        args = bench.build_parser().parse_args([
+            "tune", "--model", "org/m", "--quant", "Q", "--tag", "post",
+            "--offload-axis", "moe", "--offload-grid", "0",
+            "--kv-levels", "q8_0", "--spec-modes", "none,ngram,mtp",
+            "--draft-n", "2,3", "--load-modes", "mmap",
+            "--moe-cache-mib", "off,2048", "--vram-cap-mib", "11450",
+            "--probes", "1", "--max-refine-passes", "0",
+            "--showdown-top-k", "3", "--showdown-probes", "2",
+            "--tune-dir", td,
+        ])
+        rc = _run_tune(args, fake_load, fake_chat, cpu_count=24)
+        self.assertEqual(rc, 0)
+        data = _read(td, "post")
+        stages = {r["stage"] for r in data["rows"]}
+        self.assertIn("post_draft_n", stages)
+        self.assertIn("post_threads", stages)
+        self.assertIn("post_moe_cache", stages)
+        self.assertEqual(data["best"]["spec"], "mtp")
+        self.assertEqual(data["best"]["n_cpu_moe"], 3)
+        self.assertEqual(data["best"]["draft_n"], 2)
+        self.assertEqual(data["best"]["moe_cache_mib"], "2048")
+
+    def test_same_axis_sweeps_accept_small_improvement(self):
+        last_payload: dict = {}
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            last_payload.clear()
+            last_payload.update(payload)
+            return {
+                "model_identifier": "org/m",
+                "resident_mib": 10000,
+                "n_cpu_moe": payload.get("n_cpu_moe", 0),
+            }
+
+        def fake_chat(*_a, **_kw):
+            extra = last_payload.get("llama_extra_args") or []
+            th = int(extra[extra.index("-t") + 1]) if "-t" in extra else 6
+            has_mc = "--moe-cache-mib" in extra
+            # 102 vs 100 is ~1.5% turn_s improvement (< 3% default margin);
+            # 103.5 vs 102 is ~1.2% turn_s improvement (< 3% default margin).
+            dec = 100.0
+            if th == 8:
+                dec = 102.0
+            if has_mc:
+                dec += 1.5
+            return _response(decode=dec, prompt=1000.0)
+
+        td = tempfile.mkdtemp()
+        args = bench.build_parser().parse_args([
+            "tune", "--model", "org/m", "--quant", "Q", "--tag", "margin",
+            "--offload-axis", "moe", "--offload-grid", "2",
+            "--kv-levels", "q8_0", "--spec-modes", "none",
+            "--load-modes", "mmap", "--moe-cache-mib", "off,2048",
+            "--vram-cap-mib", "11450", "--probes", "1",
+            "--max-refine-passes", "0", "--showdown-probes", "1",
+            "--tune-dir", td,
+        ])
+        rc = _run_tune(args, fake_load, fake_chat, cpu_count=24)
+        self.assertEqual(rc, 0)
+        data = _read(td, "margin")
+        self.assertEqual(data["best"]["threads"], 8)
+        self.assertEqual(data["best"]["moe_cache_mib"], "2048")
+
 
 if __name__ == "__main__":
     unittest.main()

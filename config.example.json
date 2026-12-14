@@ -15,6 +15,18 @@
     "model": null,
     "send_llamacpp_params": false
   },
+  "judge": {
+    "mode": "",
+    "base_url": "",
+    "api_key": "",
+    "model": "Qwen/Qwen2.5-7B-Instruct-GGUF:Q4_K_M",
+    "bin": "",
+    "port": 8099,
+    "ctx": 8192,
+    "threads": null,
+    "timeout": 120,
+    "load_timeout": 300
+  },
   "auto_start": true,
   "unsloth_bin": "",
   "startup_timeout": 45,

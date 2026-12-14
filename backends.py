@@ -94,6 +94,8 @@ def translate_payload(payload: dict, caps: set[str] | None = None) -> tuple[list
             warns.append("this llama-server has no --spec-type; ngram speculation skipped")
 
     extra = payload.get("llama_extra_args") or []
+    if caps is not None and "--moe-cache-mib" in extra and not has("--moe-cache-mib"):
+        warns.append("this llama-server has no --moe-cache-mib; ignoring")
     flags += [str(x) for x in extra]
     return flags, warns
 

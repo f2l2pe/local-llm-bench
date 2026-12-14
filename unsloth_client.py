@@ -55,6 +55,7 @@ def load_config(config_path: Path | None = None, backend: str | None = None) -> 
         "backend": cfg.get("backend"),
         "llamacpp": cfg.get("llamacpp") or {},
         "openai": cfg.get("openai") or {},
+        "judge": cfg.get("judge") or {},
         "config_path": str(path),
     }
 
@@ -142,7 +143,7 @@ def load_model(
     base_url: str,
     api_key: str,
     payload: dict,
-    timeout: int = 180,
+    timeout: int = 900,
 ) -> dict:
     """Load a model via `/api/inference/load` and poll `/api/inference/status` until ready."""
     if _BACKEND is not None:
@@ -163,11 +164,24 @@ def load_model(
             continue
 
         state = str(last_status.get("status") or last_status.get("state") or "").lower()
-        active = last_status.get("model_identifier") or last_status.get("active_model")
+        candidates = [
+            last_status.get("active_model"),
+            last_status.get("model_identifier"),
+            *(last_status.get("loaded") or []),
+            *(last_status.get("serving") or []),
+        ]
+        names = [str(c) for c in candidates if c]
         if state in ("error", "failed"):
             raise RuntimeError(f"Model load entered error state: {last_status}")
-        if active and state not in ("loading", "unloading", "starting"):
-            if not target_model or target_model == active or target_model in str(active):
+        if names and state not in ("loading", "unloading", "starting"):
+            def _norm(x: object) -> str:
+                return str(x).replace("\\", "/").replace("--", "/").lower()
+
+            target_n = _norm(target_model or "")
+            if not target_model or any(
+                target_n == _norm(n) or target_n in _norm(n) or _norm(n) in target_n
+                for n in names
+            ):
                 return last_status
         time.sleep(1.5)
 
