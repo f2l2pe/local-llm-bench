@@ -38,7 +38,9 @@ class OpenAIBackend:
         return None
 
     def _headers(self) -> dict:
-        return {} if self.api_key == "none" else {"Authorization": f"Bearer {self.api_key}"}
+        if not self.api_key or self.api_key.lower() == "none":
+            return {}
+        return {"Authorization": f"Bearer {self.api_key}"}
 
     def list_models(self, timeout: int = 5) -> list[str]:
         req = urllib.request.Request(f"{self.base_url}/models", headers=self._headers())

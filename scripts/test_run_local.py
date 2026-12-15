@@ -662,6 +662,30 @@ class TestRepoMapAstGrepAndRuff(unittest.TestCase):
         bullets = run_local._parse_lesson_bullets(target)
         self.assertEqual(bullets, ["- Second rule", "- Third rule"])
 
+    def test_api_request_omits_auth_when_key_empty_or_none(self):
+        captured = []
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"{}"
+
+        def fake_urlopen(req, timeout=300):
+            captured.append(dict(req.header_items()))
+            return _Resp()
+
+        with mock.patch.object(run_local.urllib.request, "urlopen", side_effect=fake_urlopen):
+            for key in ("", "none", "NONE"):
+                run_local.api_request("http://127.0.0.1:8888/v1", key, "/models")
+                self.assertNotIn("Authorization", captured[-1])
+            run_local.api_request("http://127.0.0.1:8888/v1", "sk-secret", "/models")
+            self.assertEqual(captured[-1].get("Authorization"), "Bearer sk-secret")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -74,7 +74,9 @@ def _request_json(
     payload: dict | None = None,
     timeout: int = 30,
 ) -> dict:
-    headers = {"Authorization": f"Bearer {api_key}"}
+    headers: dict[str, str] = {}
+    if api_key and api_key.lower() != "none":
+        headers["Authorization"] = f"Bearer {api_key}"
     data = None
     method = "GET"
     if payload is not None:
@@ -208,10 +210,11 @@ def _request_chat_stream(
 ) -> dict:
     """POST an SSE chat completion request and assemble content, reasoning, usage, and timings."""
     headers = {
-        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
     }
+    if api_key and api_key.lower() != "none":
+        headers["Authorization"] = f"Bearer {api_key}"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
 

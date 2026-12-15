@@ -94,9 +94,10 @@ class TestOpenAIBackend(OpenAIStubTestCase):
         self.assertEqual(_Stub.gets[-1].get("Authorization"), "Bearer sk-test")
 
     def test_status_skips_auth_header_when_key_is_none(self):
-        uc.set_backend(backends.OpenAIBackend(self.base, api_key="none"))
-        uc.get_status("", "")
-        self.assertNotIn("Authorization", _Stub.gets[-1])
+        for key in ("none", "NONE"):
+            uc.set_backend(backends.OpenAIBackend(self.base, api_key=key))
+            uc.get_status("", "")
+            self.assertNotIn("Authorization", _Stub.gets[-1])
 
     def test_configured_model_overrides_autodetect(self):
         uc.set_backend(backends.OpenAIBackend(self.base, model="other"))
