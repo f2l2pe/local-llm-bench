@@ -113,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--top-k", type=int, default=None)
     sw.add_argument("--min-p", type=float, default=None)
     sw.add_argument("--presence-penalty", type=float, default=None)
+    sw.add_argument("--strata-profile", default=None, help="Optional Strata run-config JSON path for --backend strata")
     sw.add_argument("--out", default=None, help="Optional JSON output path for sweep results")
 
     tn = sub.add_parser("tune", help="Phase 1: staged speed tuning across offload, KV quant, spec/MTP, load_mode, threads.")
@@ -135,8 +136,21 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--yarn-orig-ctx", type=int, default=None, help="Inject YaRN only when --ctx exceeds this")
     tn.add_argument("--vram-cap-mib", type=int, default=roster.load_cap_default(),
                     help="Max resident VRAM in MiB (default: models.json vram_cap_mib / $UNSLOTH_VRAM_CAP_MIB / 12250)")
+    tn.add_argument("--vram-headroom-mib", type=int, default=None,
+                    help="Safety headroom subtracted from --vram-cap-mib (default: 64 for Strata, 0 otherwise)")
     tn.add_argument("--min-decode-tps", type=float, default=None, help="Minimum acceptable decode throughput in tok/s (candidates below fail)")
     tn.add_argument("--strata-profile", default=None, help="Optional Strata run-config JSON path for --backend strata")
+    tn.add_argument("--fast", action="store_true", help="Lighter Phase 1 probing/refinement for faster rough tuning")
+    tn.add_argument("--better-margin", type=float, default=None,
+                    help="Relative turn-time improvement required to replace the incumbent (default: 0.03 for <=2 probes else 0.02)")
+    tn.add_argument("--q4-turn-margin", type=float, default=0.06,
+                    help="Extra turn-time margin required before choosing q4_0 KV over q8_0/f16 (default: 0.06)")
+    tn.add_argument("--f16-turn-margin", type=float, default=-0.01,
+                    help="Turn-time margin for choosing f16 KV (negative allows f16 up to this fraction slower; default: -0.01)")
+    tn.add_argument("--showdown-q4-win-margin", type=float, default=0.06,
+                    help="Showdown margin by which q4_0 must beat the best non-q4_0 KV survivor (default: 0.06)")
+    tn.add_argument("--showdown-f16-tolerance", type=float, default=0.01,
+                    help="Showdown tolerance for preferring f16 within this fraction of the winner's turn time (default: 0.01)")
     tn.add_argument("--ctx", type=int, default=32768)
     tn.add_argument("--probes", type=int, default=2)
     tn.add_argument("--objective-prefill-tok", type=int, default=2048)

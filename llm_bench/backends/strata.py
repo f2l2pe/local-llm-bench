@@ -22,7 +22,9 @@ from pathlib import Path
 from llm_bench.backends.base import (
     LOG_DIR,
     _gpu_total_used_mib,
+    _wait_port_closed,
     _windows_process_vram_mib,
+    terminate_process_tree,
 )
 
 DEFAULT_STRATA_ACTIVE_JSON = Path(r"C:\Unsloth\studio\engines\strata\active.json")
@@ -249,36 +251,9 @@ class StrataBackend:
         proc, self.proc = self.proc, None
         if proc is None:
             return
-        if os.name == "nt":
-            # Kill the whole child tree BEFORE terminating the parent cmd.exe wrapper,
-            # otherwise terminating cmd.exe orphans python.exe/strata.exe on the port.
-            try:
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                               capture_output=True, timeout=15)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    pass
-        except OSError:
-            pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            pass
-        # Wait briefly for the listening socket to release before the next trial binds.
-        deadline = time.time() + 10.0
-        while time.time() < deadline and self._healthy():
-            time.sleep(0.25)
+        terminate_process_tree(proc, timeout=10)
+        # Wait for the listening socket to release before the next trial binds.
+        _wait_port_closed(self.host, self.port, timeout=10.0)
 
     def _tail_log(self, n: int = 15) -> str:
         try:
@@ -327,9 +302,13 @@ class StrataBackend:
         self._log_path = LOG_DIR / "strata-server.log"
         self._baseline_mib = _gpu_total_used_mib()
         log = open(self._log_path, "w", encoding="utf-8", errors="replace")
-        creation = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        popen_kwargs: dict = {"stdout": log, "stderr": subprocess.STDOUT}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
         try:
-            self.proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=creation)
+            self.proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             raise RuntimeError(f"could not start strata ({self.bin}): {exc}. Set STRATA_BIN or strata.bin.") from exc
         finally:
@@ -355,16 +334,17 @@ class StrataBackend:
         raise TimeoutError(f"Timed out waiting for strata to load ({payload.get('model_path')}).\n{self._tail_log()}")
 
     def vram_used_mib(self, v1_status: dict | None = None) -> int | None:
-        """Resident VRAM: reported by /v1/status when available, else per-process/total GPU probes."""
+        """Resident VRAM: prefer meaningful per-process measurement, then /v1/status, then total GPU probes."""
+        if self._running():
+            v = _windows_process_vram_mib(self.proc.pid)  # type: ignore[union-attr]
+            # A .cmd/launcher wrapper reports 0 MiB; prefer Strata's own status in that case.
+            if v is not None and v > 0:
+                return v
         gpu = ((v1_status or {}).get("machine") or {}).get("gpu")
         if isinstance(gpu, dict):
             val = gpu.get("used_mib")
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 return int(round(val))
-        if self._running():
-            v = _windows_process_vram_mib(self.proc.pid)  # type: ignore[union-attr]
-            if v is not None:
-                return v
         now = _gpu_total_used_mib()
         if now is None:
             return None

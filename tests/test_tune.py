@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -15,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 import bench  # noqa: E402
 import pipeline  # noqa: E402
+from llm_bench import config as cfg_mod  # noqa: E402
 
 CFG = {"base_url": "http://x/v1", "api_key": "k", "backend": "unsloth"}
 
@@ -644,7 +647,8 @@ class TestTunerImprovements(unittest.TestCase):
         import backends
         payload = bench.build_load_payload("org/m", "Q", moe_cache_mib="2048")
         flags, warns = backends.translate_payload(payload, caps={"--n-cpu-moe"})
-        self.assertIn("--moe-cache-mib", flags)
+        self.assertNotIn("--moe-cache-mib", flags)
+        self.assertNotIn("2048", flags)
         self.assertTrue(any("--moe-cache-mib" in w for w in warns))
 
 
@@ -831,6 +835,33 @@ class TestMinDecodeTpsAndStrata(unittest.TestCase):
         self.assertEqual(data["best_payload"]["vram_reserve_mib"], 1280)
         self.assertIs(data["best_payload"]["spec_cost"], True)
 
+    def test_strata_kv_only_level_sets_base_kv_for_fit_and_spec(self):
+        args, td = _args("--vram-cap-mib", "13000", "--kv-levels", "k8v4",
+                         "--spec-modes", "none,mtp", "--draft-n", "3")
+        payloads: list[dict] = []
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            payloads.append(dict(payload))
+            return {"model_identifier": "org/m", "resident_mib": 11500}
+
+        def fake_chat(*a, **k):
+            return _response(decode=90.0)
+
+        cfg = {"base_url": "http://x/v1", "api_key": "strata", "backend": "strata"}
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", fake_chat):
+            rc = bench.cmd_tune(args, cfg)
+
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        stages = {r["stage"] for r in data["rows"]}
+        self.assertIn("strata_fit", stages)
+        self.assertIn("spec", stages)
+        self.assertTrue(payloads)
+        self.assertTrue(all(p.get("cache_type_kv") == "k8v4" for p in payloads), payloads)
+        self.assertEqual(data["best"]["kv"], "k8v4")
+
     def test_min_decode_tps_rescued_by_mtp_stage(self):
         args, td = _args("--vram-cap-mib", "13000", "--min-decode-tps", "70",
                          "--kv-levels", "q8_0", "--spec-modes", "none,mtp", "--draft-n", "3")
@@ -875,6 +906,324 @@ class TestMinDecodeTpsAndStrata(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--min-decode-tps") + 1], "70.0")
         self.assertIn("--strata-profile", cmd)
         self.assertEqual(cmd[cmd.index("--strata-profile") + 1], "p.json")
+
+
+class TestAuditRegressions(unittest.TestCase):
+    def test_safe_error_handles_empty_and_multiline_messages(self):
+        self.assertEqual(bench._safe_error(ValueError("")), "ValueError")
+        self.assertEqual(bench._safe_error(RuntimeError("first line\nsecond")), "first line")
+
+    def test_load_and_probe_errors_are_isolated(self):
+        args, td = _args("--offload-grid", "0")
+
+        def empty_load(*a, **k):
+            raise RuntimeError("")
+
+        rc = _run_tune(args, empty_load)
+        self.assertEqual(rc, 1)
+        row = _read(td)["rows"][0]
+        self.assertEqual(row["status"], "load_error")
+        self.assertEqual(row["error"], "RuntimeError")
+
+        args2, td2 = _args("--offload-grid", "0")
+
+        def bad_chat(*a, **k):
+            raise RuntimeError("probe exploded")
+
+        rc2 = _run_tune(
+            args2,
+            lambda *a, **k: {"model_identifier": "org/m", "resident_mib": 10000},
+            bad_chat,
+        )
+        self.assertEqual(rc2, 1)
+        row2 = _read(td2)["rows"][0]
+        self.assertEqual(row2["status"], "probe_error")
+        self.assertEqual(row2["error"], "probe exploded")
+
+    def test_load_error_and_probe_error_rows_are_not_restored_as_cache(self):
+        args, td = _args("--offload-grid", "0")
+        out = Path(td) / "t.json"
+        with mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            with mock.patch.object(bench.uc, "load_model", lambda *a, **k: {
+                    "model_identifier": "org/m", "resident_mib": 10000}):
+                self.assertEqual(bench.cmd_tune(args, CFG), 0)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            # Inject a stale transient row carrying the same candidate key.
+            stale = dict(data["rows"][0])
+            stale.update({"stage": "offload", "status": "load_error", "error": "transient",
+                          "decode_tps": None, "turn_s": None})
+            data["rows"] = [stale]
+            (Path(td) / "t.partial.json").write_text(json.dumps(data), encoding="utf-8")
+            loads: list[dict] = []
+
+            def rec_load(base_url, api_key, payload, timeout=180):
+                loads.append(payload)
+                return {"model_identifier": "org/m", "resident_mib": 10000}
+
+            with mock.patch.object(bench.uc, "load_model", rec_load):
+                args2, _ = _args("--offload-grid", "0", "--resume")
+                args2.tune_dir = td
+                self.assertEqual(bench.cmd_tune(args2, CFG), 0)
+            self.assertTrue(loads, "stale load_error rows must not suppress evaluation")
+
+    def test_resume_rejects_model_mismatch(self):
+        args, td = _args("--offload-grid", "0")
+        with mock.patch.object(bench.uc, "load_model", lambda *a, **k: {
+                "model_identifier": "org/m", "resident_mib": 10000}), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            self.assertEqual(bench.cmd_tune(args, CFG), 0)
+        out = Path(td) / "t.json"
+        data = json.loads(out.read_text(encoding="utf-8"))
+        data["model"] = "org/other"
+        (Path(td) / "t.partial.json").write_text(json.dumps(data), encoding="utf-8")
+        loads: list[dict] = []
+        with mock.patch.object(bench.uc, "load_model", lambda *a, **k: (
+                loads.append(a[2]) or {"model_identifier": "org/m", "resident_mib": 10000})), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            args2, _ = _args("--offload-grid", "0", "--resume")
+            args2.tune_dir = td
+            self.assertEqual(bench.cmd_tune(args2, CFG), 0)
+        self.assertTrue(loads)
+
+    def test_cli_empty_and_invalid_lists_return_2(self):
+        for extra in (
+            ["--spec-modes", ""],
+            ["--draft-n", ""],
+            ["--draft-n", "a,3"],
+            ["--load-modes", " "],
+            ["--kv-levels", " "],
+            ["--offload-grid", "x,1"],
+            ["--threads", "x"],
+        ):
+            args, _ = _args(*extra)
+            with mock.patch.object(bench.uc, "load_model") as load_mock:
+                self.assertEqual(bench.cmd_tune(args, CFG), 2, extra)
+                load_mock.assert_not_called()
+
+    def test_min_decode_tps_rechecks_near_threshold(self):
+        args, td = _args("--offload-grid", "0", "--min-decode-tps", "70")
+        calls = 0
+
+        def fake_chat(*a, **k):
+            nonlocal calls
+            calls += 1
+            return _response(decode=65.0)
+
+        rc = _run_tune(
+            args,
+            lambda *a, **k: {"model_identifier": "org/m", "resident_mib": 10000},
+            fake_chat,
+        )
+        self.assertEqual(rc, 1)
+        row = _read(td)["rows"][0]
+        self.assertEqual(row["status"], "below_min_tps")
+        self.assertEqual(row.get("recheck_probes"), 3)
+        self.assertEqual(calls, 8)
+
+    def test_fail_no_fitting_ignores_over_vram_decode_for_fastest(self):
+        args, td = _args("--offload-grid", "0", "--vram-cap-mib", "12250",
+                         "--min-decode-tps", "70")
+
+        def fake_load(*a, **k):
+            return {"model_identifier": "org/m", "resident_mib": 10000}
+
+        def fake_chat(*a, **k):
+            return _response(decode=200.0)
+
+        out = io.StringIO()
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status",
+                               lambda *a, **k: {"model_identifier": "org/m", "resident_mib": 13000}), \
+             mock.patch.object(bench.uc, "chat_complete", fake_chat), \
+             contextlib.redirect_stdout(out):
+            rc = bench.cmd_tune(args, CFG)
+        self.assertEqual(rc, 1)
+        row = _read(td)["rows"][0]
+        self.assertEqual(row["status"], "over_vram")
+        self.assertEqual(row["decode_tps"], 200.0)
+        self.assertIn("fastest observed: None", out.getvalue())
+
+    def test_unknown_vram_sets_warning(self):
+        args, td = _args("--offload-grid", "0")
+        rc = _run_tune(
+            args,
+            lambda *a, **k: {},
+            lambda *a, **k: _response(),
+        )
+        self.assertEqual(rc, 0)
+        row = _read(td)["rows"][0]
+        self.assertEqual(row["warning"], "vram_unknown")
+
+    def test_strata_default_headroom_and_override(self):
+        cfg = {"base_url": "http://x/v1", "api_key": "strata", "backend": "strata"}
+
+        def fake_load(*a, **k):
+            return {"model_identifier": "org/m", "resident_mib": 9980}
+
+        args, td = _args("--vram-cap-mib", "10000", "--kv-levels", "q8_0",
+                         "--offload-axis", "moe")
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            self.assertEqual(bench.cmd_tune(args, cfg), 1)
+        data = _read(td)
+        self.assertEqual(data["vram_headroom_mib"], 64)
+        self.assertEqual(data["effective_vram_cap_mib"], 9936)
+        self.assertTrue(all(r["status"] == "over_vram" for r in data["rows"]))
+
+        args2, td2 = _args("--vram-cap-mib", "10000", "--vram-headroom-mib", "0",
+                           "--kv-levels", "q8_0", "--offload-axis", "moe")
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", lambda *a, **k: _response()):
+            self.assertEqual(bench.cmd_tune(args2, cfg), 0)
+        self.assertEqual(_read(td2)["effective_vram_cap_mib"], 10000)
+
+    def test_fast_mode_and_margins_recorded(self):
+        args, td = _args("--offload-grid", "0", "--fast",
+                         "--q4-turn-margin", "0.11", "--f16-turn-margin", "0.0",
+                         "--showdown-q4-win-margin", "0.08",
+                         "--showdown-f16-tolerance", "0.02")
+        rc = _run_tune(
+            args,
+            lambda *a, **k: {"model_identifier": "org/m", "resident_mib": 10000},
+            lambda *a, **k: _response(),
+        )
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        self.assertTrue(data["fast"])
+        self.assertEqual(data["probe_sig"]["run_probes"], 1)
+        self.assertEqual(data["probe_sig"]["run_refine_passes"], 0)
+        self.assertEqual(data["tuning_margins"]["q4_turn_margin"], 0.11)
+        self.assertEqual(data["tuning_margins"]["f16_turn_margin"], 0.0)
+        self.assertEqual(data["tuning_margins"]["showdown_q4_win_margin"], 0.08)
+        self.assertEqual(data["tuning_margins"]["showdown_f16_tolerance"], 0.02)
+
+    def test_attach_mode_refused_for_tune_sweep_and_probe_load(self):
+        self.assertEqual(
+            bench._refuse_unmanaged({"backend": "llamacpp", "llamacpp": {"manage": False}}, "tune"), 2
+        )
+        self.assertEqual(
+            bench._refuse_unmanaged({"backend": "strata", "strata": {"manage": False}}, "sweep"), 2
+        )
+        self.assertIsNone(
+            bench._refuse_unmanaged({"backend": "llamacpp", "llamacpp": {"manage": True}}, "tune")
+        )
+        args = bench.build_parser().parse_args(["probe", "--model", "org/m", "--quant", "Q"])
+        with mock.patch.object(bench.uc, "load_model") as load_mock:
+            rc = bench.cmd_probe(args, {"backend": "openai", "base_url": "x", "api_key": "k"})
+        self.assertEqual(rc, 2)
+        load_mock.assert_not_called()
+        for backend in ("llamacpp", "strata"):
+            cfg = {"backend": backend, backend: {"manage": False}}
+            with mock.patch.object(bench.uc, "load_model") as load_mock:
+                self.assertEqual(bench.cmd_probe(args, cfg), 2)
+                load_mock.assert_not_called()
+
+    def test_pipeline_main_returns_nonzero_when_phase1_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            roster_path = Path(td) / "models.json"
+            roster_path.write_text(json.dumps({
+                "vram_cap_mib": 12250,
+                "models": [{"tag": "m1", "repo": "o/r", "quant": "Q", "offload": "moe"}],
+            }), encoding="utf-8")
+            with mock.patch.object(
+                pipeline.sys, "argv",
+                ["pipeline.py", "--backend", "openai", "--models", str(roster_path), "--phase", "1"],
+            ), mock.patch.object(pipeline, "phase1", return_value=1), \
+               contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pipeline.main(), 1)
+
+    def test_env_fingerprint_rocm_and_backend_version(self):
+        def fake_check_output(cmd, **kw):
+            joined = " ".join(cmd).lower()
+            if "nvidia-smi" in joined:
+                raise OSError("missing")
+            if "showproductname" in joined:
+                if "--json" in joined:
+                    return json.dumps({"card0": {"Card series": "AMD Radeon RX 9070 XT"}})
+                return "Card series: AMD Radeon RX 9070 XT"
+            if "showdriverversion" in joined:
+                return "Driver Version: 6.4.0"
+            if "llama" in joined:
+                return "llama.cpp version 1234"
+            raise OSError("unexpected")
+
+        with mock.patch.object(cfg_mod.subprocess, "check_output", side_effect=fake_check_output), \
+             mock.patch.object(cfg_mod.backends, "resolve_strata_cmd", return_value="strata"), \
+             mock.patch.object(cfg_mod, "_capture_version", return_value="llama.cpp version 1234"):
+            env = bench._collect_env_fingerprint({
+                "backend": "llamacpp", "llamacpp": {"bin": "/bin/llama-server"},
+            })
+        self.assertEqual(env["gpu_name"], "AMD Radeon RX 9070 XT")
+        self.assertEqual(env["driver_version"], "6.4.0")
+        self.assertEqual(env["backend_version"], "llama.cpp version 1234")
+
+    def test_quality_gate_forces_q8_baseline_and_reloads_candidate(self):
+        loads: list[dict] = []
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            loads.append(dict(payload))
+            return {"model_identifier": "org/m", "resident_mib": 10000}
+
+        args, td = _args("--offload-grid", "0", "--kv-levels", "q4_0",
+                         "--allow-q4-kv", "--quality-gate")
+        rc = _run_tune(args, fake_load, lambda *a, **k: _response())
+        self.assertEqual(rc, 0)
+        self.assertEqual([p.get("cache_type_kv") for p in loads], ["q4_0", "q8_0", "q4_0"])
+        self.assertEqual(_read(td)["best"]["status"], "ok")
+
+    def test_quality_gate_fails_closed_when_baseline_load_fails(self):
+        def fake_load(base_url, api_key, payload, timeout=180):
+            if payload.get("cache_type_kv") == "q8_0":
+                raise RuntimeError("baseline unavailable")
+            return {"model_identifier": "org/m", "resident_mib": 10000}
+
+        args, td = _args("--offload-grid", "0", "--kv-levels", "q4_0",
+                         "--allow-q4-kv", "--quality-gate")
+        rc = _run_tune(args, fake_load, lambda *a, **k: _response())
+        self.assertEqual(rc, 1)
+        data = _read(td)
+        self.assertIsNone(data["best"])
+        self.assertEqual(data["rows"][0]["status"], "quality_failed")
+        self.assertEqual(data["rows"][0]["warning"], "quality_gate_missing_baseline")
+
+    def test_quality_gate_fails_closed_when_baseline_code_fails(self):
+        row = {"status": "ok", "turn_s": 1.0, "warning": ""}
+        bench._quality_gate_decide(row, {"kv": "q4_0"},
+                                   {"code_ok": False, "code_text": "bad"},
+                                   {"code_ok": True, "code_text": "good"}, None)
+        self.assertEqual(row["status"], "quality_failed")
+        self.assertEqual(row["warning"], "quality_gate_baseline_failed")
+
+    def test_quality_gate_missing_baseline_fails_closed(self):
+        row = {"status": "ok", "turn_s": 1.0, "warning": ""}
+        bench._quality_gate_decide(row, {"kv": "q4_0"}, None, {"code_ok": True}, None)
+        self.assertEqual(row["status"], "quality_failed")
+        self.assertEqual(row["warning"], "quality_gate_missing_baseline")
+
+    def test_sandbox_rejects_unsafe_probe_code(self):
+        self.assertTrue(bench._probe_code_is_safe("assert 1 + 1 == 2"))
+        self.assertTrue(bench._probe_code_is_safe("from typing import List\nassert List[int]"))
+        self.assertFalse(bench._probe_code_is_safe("import os\nos.system('x')"))
+        self.assertFalse(bench._probe_code_is_safe("from os import system"))
+        self.assertFalse(bench._probe_code_is_safe("open('secret')"))
+        self.assertFalse(bench._probe_code_is_safe("().__class__"))
+        self.assertFalse(bench._run_code_sandboxed("import os"))
+
+    def test_translate_drops_unsupported_moe_cache_share_flag(self):
+        import backends
+        payload = bench.build_load_payload("org/m", "Q", moe_cache_mib="2048",
+                                           moe_cache_cpu_share=0.25)
+        flags, warns = backends.translate_payload(payload, caps={"--n-cpu-moe"})
+        self.assertNotIn("--moe-cache-mib", flags)
+        self.assertNotIn("--moe-cache-cpu-share", flags)
+        self.assertNotIn("2048", flags)
+        self.assertNotIn("0.25", flags)
+        self.assertTrue(any("--moe-cache-mib" in w for w in warns))
 
 
 if __name__ == "__main__":

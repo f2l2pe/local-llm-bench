@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 from llm_bench import tasks as bt
@@ -13,6 +16,94 @@ from llm_bench._compat import bench_attr
 from llm_bench.backends import unsloth as uc
 from llm_bench.config import PROBE_PROMPT, QUALITY_REASONING_PROMPT
 from llm_bench.tuner.payload import MID_CONTEXT_PROMPT, build_mid_context_prompt
+
+# Recheck near-threshold decode measurements with extra probes to reduce noise.
+MIN_DECODE_TPS_RECHECK_FRACTION = 0.15
+
+_FORBIDDEN_PROBE_NAMES = frozenset({
+    "__import__", "open", "exec", "eval", "compile", "input", "globals", "locals",
+    "vars", "getattr", "setattr", "delattr", "breakpoint", "help", "exit", "quit",
+    "dir", "type", "object", "super", "memoryview", "classmethod", "staticmethod",
+    "property", "os", "sys", "subprocess", "socket", "urllib", "http", "ctypes",
+    "shutil", "pathlib", "importlib", "builtins", "marshal", "pickle", "shelve",
+    "code", "license", "credits", "copyright",
+})
+_SAFE_PROBE_MODULES = frozenset({
+    "__future__", "bisect", "collections", "copy", "dataclasses", "datetime",
+    "decimal", "enum", "fractions", "functools", "heapq", "itertools", "json",
+    "math", "numbers", "operator", "random", "re", "statistics", "string",
+    "textwrap", "typing",
+})
+
+
+def _safe_error(exc: BaseException) -> str:
+    """First line of an exception message, falling back to its type name."""
+    msg = str(exc).strip()
+    if msg:
+        return msg.splitlines()[0][:200]
+    return type(exc).__name__
+
+
+def _probe_code_is_safe(code: str) -> bool:
+    """Reject AST constructs that could escape the quality-probe sandbox."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split(".", 1)[0] not in _SAFE_PROBE_MODULES for alias in node.names):
+                return False
+        elif isinstance(node, ast.ImportFrom):
+            if node.level or not node.module or node.module.split(".", 1)[0] not in _SAFE_PROBE_MODULES:
+                return False
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            return False
+        if isinstance(node, ast.Name):
+            if node.id.startswith("__") or node.id in _FORBIDDEN_PROBE_NAMES:
+                return False
+    return True
+
+
+def _run_code_sandboxed(code: str, timeout: int = 10) -> bool:
+    """Run model-generated probe code in a temp cwd with stripped env and limits."""
+    if not _probe_code_is_safe(code):
+        return False
+    with tempfile.TemporaryDirectory(prefix="llm-quality-probe-") as tmp:
+        env: dict[str, str] = {"PYTHONIOENCODING": "utf-8", "TEMP": tmp, "TMP": tmp}
+        if os.name == "nt":
+            for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+                if os.environ.get(key):
+                    env[key] = os.environ[key]
+        kwargs: dict = {
+            "cwd": tmp,
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "timeout": timeout,
+        }
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+
+            def _apply_limits() -> None:
+                try:
+                    import resource  # POSIX only
+                    resource.setrlimit(resource.RLIMIT_CPU, (max(1, timeout - 5), timeout))
+                    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+                except Exception:
+                    pass
+
+            kwargs["preexec_fn"] = _apply_limits
+        else:
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run([sys.executable, "-I", "-S", "-c", code], **kwargs)
+            return proc.returncode == 0
+        except Exception:
+            return False
 
 def _run_probe(
     cfg: dict,
@@ -61,13 +152,7 @@ def _run_quality_probe(cfg: dict, model_id: str, *, include_reasoning: bool = Fa
     code = (r1.get("code") or "").strip()
     code_ok = bool(code) and not judge.has_repetition_loop(r1.get("content") or "")
     if code_ok:
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", code], timeout=10, capture_output=True
-            )
-            code_ok = proc.returncode == 0
-        except Exception:
-            code_ok = False
+        code_ok = _run_code_sandboxed(code, timeout=10)
     reasoning_text = ""
     reasoning_loop = False
     if include_reasoning:
@@ -120,6 +205,7 @@ def _measure_probe(
     prefill_tok: int = 2048,
     decode_tok: int = 768,
     long_prefill_probe: bool = False,
+    ctx: int | None = None,
 ) -> dict:
     """Warm up once, then time standard decode probes plus one mid-context prefill probe."""
     run_probe = bench_attr("_run_probe", _run_probe)
@@ -130,9 +216,9 @@ def _measure_probe(
             top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
         )
     except Exception as exc:  # warmup failures are reported but do not abort the stage
-        print(f"warmup failed: {str(exc).splitlines()[0][:160]}", flush=True)
+        print(f"warmup failed: {_safe_error(exc)[:160]}", flush=True)
 
-    tps_vals: list[float] = []
+    tps_vals: list[float | None] = []
     ptps_vals: list[float] = []
     wall_vals: list[float] = []
     last_tokens = 0
@@ -142,56 +228,86 @@ def _measure_probe(
             cfg, model_id, max_tokens, temp, reasoning_effort, seed=seed + i,
             top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
         )
-        tps_vals.append(res["tps"])
+        tps_vals.append(res.get("tps"))
         if res.get("prompt_tps") is not None:
             ptps_vals.append(res["prompt_tps"])
-        wall_vals.append(res["wall_s"])
-        last_tokens = res["tokens"]
+        wall = res.get("wall_s")
+        wall_vals.append(float(wall) if isinstance(wall, (int, float)) and not isinstance(wall, bool) else 0.0)
+        last_tokens = res.get("tokens", 0)
+
+    valid_tps = [
+        float(v) for v in tps_vals
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+    ]
+    if not valid_tps:
+        raise RuntimeError("probe returned no positive decode throughput")
+    decode_tps = round(statistics.median(valid_tps), 1)
+    if decode_tps <= 0:
+        raise RuntimeError("probe returned zero decode throughput")
 
     # Mid-context coding probe: exposes prefill limits that short prompts hide.
-    mid_res, mid_meta = run_probe(
-        cfg, model_id, 128, temp, reasoning_effort, seed=seed + 500,
-        prompt=MID_CONTEXT_PROMPT,
-        top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
-    )
-    last_meta = mid_meta
-
-    decode_tps = round(statistics.median(tps_vals), 1)
-    short_prompt_tps = round(statistics.median(ptps_vals), 1) if ptps_vals else None
-    mid_prompt_tps = (
-        round(mid_res["prompt_tps"], 1) if mid_res.get("prompt_tps") is not None else None
-    )
-    long_prompt_tps = None
-    if long_prefill_probe:
-        long_res, long_meta = run_probe(
-            cfg, model_id, 128, temp, reasoning_effort, seed=seed + 600,
-            prompt=build_mid_context_prompt(8192),
+    # Clamp/skip it when --ctx is too small for a ~4k-token prompt plus output.
+    mid_prompt = MID_CONTEXT_PROMPT
+    mid_skipped = False
+    if ctx is not None:
+        budget = int(ctx) - 128 - 64
+        if budget < 256:
+            mid_skipped = True
+        elif budget < 4096:
+            mid_prompt = build_mid_context_prompt(max(256, budget))
+    mid_prompt_tps = None
+    if not mid_skipped:
+        mid_res, mid_meta = run_probe(
+            cfg, model_id, 128, temp, reasoning_effort, seed=seed + 500,
+            prompt=mid_prompt,
             top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
         )
-        long_prompt_tps = (
-            round(long_res["prompt_tps"], 1) if long_res.get("prompt_tps") is not None else None
+        last_meta = mid_meta
+        mid_prompt_tps = (
+            round(mid_res["prompt_tps"], 1) if mid_res.get("prompt_tps") is not None else None
         )
-        last_meta = long_meta
+
+    short_prompt_tps = round(statistics.median(ptps_vals), 1) if ptps_vals else None
+    long_prompt_tps = None
+    if long_prefill_probe:
+        long_target: int | None = 8192
+        if ctx is not None:
+            budget = int(ctx) - 128 - 64
+            if budget < 512:
+                long_target = None
+            else:
+                long_target = min(8192, budget)
+        if long_target is not None:
+            long_res, long_meta = run_probe(
+                cfg, model_id, 128, temp, reasoning_effort, seed=seed + 600,
+                prompt=build_mid_context_prompt(long_target),
+                top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
+            )
+            long_prompt_tps = (
+                round(long_res["prompt_tps"], 1) if long_res.get("prompt_tps") is not None else None
+            )
+            last_meta = long_meta
 
     effective_prompt_tps = (
         long_prompt_tps if long_prompt_tps is not None
         else (mid_prompt_tps if mid_prompt_tps is not None else short_prompt_tps)
     )
+    turn_s = estimated_turn_s(
+        decode_tps, effective_prompt_tps,
+        prefill_tok=prefill_tok, decode_tok=decode_tok,
+    )
+    if turn_s is None:
+        raise RuntimeError("could not estimate turn time from probe result")
     out = {
         "decode_tps": decode_tps,
         "prompt_tps": effective_prompt_tps,
         "short_prompt_tps": short_prompt_tps,
         "mid_prompt_tps": mid_prompt_tps,
         "wall_s": round(statistics.median(wall_vals), 2),
-        "turn_s": round(
-            estimated_turn_s(
-                decode_tps, effective_prompt_tps,
-                prefill_tok=prefill_tok, decode_tok=decode_tok,
-            ) or 0.0,
-            3,
-        ),
+        "turn_s": round(turn_s, 3),
         "tokens": last_tokens,
         "meta": last_meta,
+        "mid_prompt_skipped": mid_skipped,
     }
     if long_prefill_probe:
         out["long_prompt_tps"] = long_prompt_tps
@@ -208,10 +324,17 @@ def _quality_gate_decide(
         row["warning"] = warning
         row["turn_s"] = None
 
-    if (q8_probe and q8_probe["code_ok"] and not q4_probe["code_ok"]) or q4_probe["reasoning_loop"]:
+    q4_probe = q4_probe or {}
+    if q8_probe is None:
+        _demote("quality_gate_missing_baseline")
+        return
+    if not q8_probe.get("code_ok"):
+        _demote("quality_gate_baseline_failed")
+        return
+    if not q4_probe.get("code_ok") or q4_probe.get("reasoning_loop"):
         _demote("quality_gate_code_failed")
         return
-    if judge_cfg is None or q8_probe is None:
+    if judge_cfg is None:
         return
     try:
         c_deg = judge.check_degradation(
@@ -219,8 +342,8 @@ def _quality_gate_decide(
         )
         quality = {"code": c_deg}
         r_deg = None
-        if q8_probe["reasoning_text"]:
-            if not q4_probe["reasoning_text"]:
+        if q8_probe.get("reasoning_text"):
+            if not q4_probe.get("reasoning_text"):
                 r_deg = {"verdict": "degraded", "confidence": 1.0, "reason": "empty reasoning output"}
             else:
                 r_deg = judge.check_degradation(
@@ -235,5 +358,5 @@ def _quality_gate_decide(
         if degraded:
             _demote("quality_gate_degraded")
     except Exception as exc:
-        row["warning"] = f"quality_judge_error:{type(exc).__name__}"
+        _demote(f"quality_judge_error:{type(exc).__name__}")
 

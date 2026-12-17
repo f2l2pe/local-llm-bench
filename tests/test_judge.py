@@ -346,7 +346,8 @@ class TestTuneQualityGate(unittest.TestCase):
             q8 = {"code_ok": True, "code_text": "b", "reasoning_text": "", "reasoning_loop": False}
             q4 = {"code_ok": True, "code_text": "c", "reasoning_text": "", "reasoning_loop": False}
             bench._quality_gate_decide(row, {"kv": "q4_0"}, q8, q4, _judge_cfg())
-        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["status"], "quality_failed")
+        self.assertIsNone(row["turn_s"])
         self.assertEqual(row["warning"], "quality_judge_error:RuntimeError")
 
     def test_cmd_tune_stops_managed_judge_in_finally(self):

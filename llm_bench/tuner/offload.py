@@ -6,10 +6,22 @@ from llm_bench.backends import unsloth as uc
 from llm_bench.tuner.payload import build_load_payload
 
 def _refuse_unmanaged(cfg: dict, cmd: str) -> int | None:
-    """The openai backend cannot load models, so Phase 1 (tune/sweep) is refused up front."""
-    if cfg.get("backend") == "openai":
+    """Refuse Phase 1 (and explicit loads) on unmanaged or attach-mode backends."""
+    backend = str(cfg.get("backend") or "unsloth").lower()
+    backend = {"llama.cpp": "llamacpp", "llama-server": "llamacpp", "llama": "llamacpp",
+               "strata-engine": "strata"}.get(backend, backend)
+    if backend == "openai":
         print("openai backend is unmanaged; skip Phase 1 and run bench.py --backend openai run --tag <tag> directly")
         return 2
+    if backend in ("llamacpp", "strata"):
+        section = cfg.get(backend)
+        manage = section.get("manage", True) if isinstance(section, dict) else True
+        if not bool(manage):
+            print(
+                f"{backend} backend is in attach mode (manage=false); {cmd} cannot apply load settings. "
+                f"Set {backend}.manage=true and restart the server."
+            )
+            return 2
     return None
 
 

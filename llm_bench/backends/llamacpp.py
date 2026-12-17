@@ -17,8 +17,10 @@ from llm_bench.backends.base import (
     LOG_DIR,
     _gpu_total_used_mib,
     _run_text,
+    _wait_port_closed,
     _windows_process_vram_mib,
     parse_caps,
+    terminate_process_tree,
     translate_payload,
 )
 
@@ -82,14 +84,15 @@ class LlamaCppBackend:
 
     def stop(self) -> None:
         proc, self.proc = self.proc, None
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
-        proc.terminate()
         try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=15)
+            already_exited = proc.poll() is not None
+        except Exception:
+            already_exited = False
+        terminate_process_tree(proc)
+        if not already_exited:
+            _wait_port_closed(self.host, self.port, timeout=10.0)
 
     def _tail_log(self, n: int = 15) -> str:
         try:
@@ -116,9 +119,13 @@ class LlamaCppBackend:
         self._log_path = LOG_DIR / "llama-server.log"
         self._baseline_mib = _gpu_total_used_mib()
         log = open(self._log_path, "w", encoding="utf-8", errors="replace")
-        creation = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        popen_kwargs: dict = {"stdout": log, "stderr": subprocess.STDOUT}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
         try:
-            self.proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=creation)
+            self.proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             raise RuntimeError(f"could not start llama-server ({self.bin}): {exc}. Set llamacpp.bin or LLAMA_SERVER_BIN.") from exc
         finally:
@@ -137,6 +144,9 @@ class LlamaCppBackend:
 
     def vram_used_mib(self) -> int | None:
         """Resident VRAM of the server: per-process on Windows, else GPU total minus pre-launch baseline."""
+        if not self.manage and not self._running():
+            # Attach mode has no launch baseline, so total GPU usage would include other processes.
+            return None
         if self._running():
             v = _windows_process_vram_mib(self.proc.pid)  # type: ignore[union-attr]
             if v is not None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -41,6 +42,105 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     os.replace(tmp_path, path)
 
 
+def _capture_version(cmd: list[str], timeout: float = 5.0) -> str | None:
+    try:
+        out = subprocess.check_output(
+            cmd, text=True, timeout=timeout, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return None
+    if not out:
+        return None
+    return out.splitlines()[0].strip()[:200] or None
+
+
+def _rocm_gpu_fingerprint() -> tuple[str | None, str | None]:
+    """Best-effort GPU name + driver/ROCm version from rocm-smi."""
+    gpu_name = None
+    driver_version = None
+    try:
+        out = subprocess.check_output(
+            ["rocm-smi", "--showproductname", "--json"],
+            text=True, timeout=5, stderr=subprocess.DEVNULL,
+        ).strip()
+        data = json.loads(out)
+        if isinstance(data, dict):
+            for card in data.values():
+                if not isinstance(card, dict):
+                    continue
+                for key in ("Card series", "Card name", "Card model", "GPU Name"):
+                    value = card.get(key)
+                    if value:
+                        gpu_name = str(value).strip()
+                        break
+                if gpu_name:
+                    break
+    except Exception:
+        pass
+    if not gpu_name:
+        for args in (["rocm-smi", "--showproductname"], ["rocminfo"]):
+            try:
+                out = subprocess.check_output(
+                    args, text=True, timeout=5, stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                continue
+            for line in out.splitlines():
+                if "Card series" in line or "Card model" in line:
+                    gpu_name = line.split(":", 1)[-1].strip()
+                    break
+                m = re.search(r"gfx[0-9a-zA-Z:_-]+", line)
+                if m and "Name:" in line:
+                    gpu_name = line.split(":", 1)[-1].strip()
+                    break
+            if gpu_name:
+                break
+    for args in (["rocm-smi", "--showdriverversion"], ["rocm-smi", "--version"]):
+        try:
+            out = subprocess.check_output(
+                args, text=True, timeout=5, stderr=subprocess.DEVNULL,
+            ).strip()
+        except Exception:
+            continue
+        if not out:
+            continue
+        m = re.search(
+            r"(?:driver\s+version|amdgpu\s+version|rocm\s+version|version)\s*[:=]\s*([^\s,]+)",
+            out, re.IGNORECASE,
+        )
+        driver_version = m.group(1) if m else out.splitlines()[0].strip()[:200]
+        if driver_version:
+            break
+    return gpu_name, driver_version
+
+
+def _backend_version(cfg: dict, meta: dict | None = None) -> str | None:
+    if meta and meta.get("backend_version"):
+        return str(meta["backend_version"])
+    backend = cfg.get("backend")
+    if not backend:
+        try:
+            backend = backends.resolve_backend_name(cfg)
+        except Exception:
+            backend = "unsloth"
+    backend = str(backend).lower()
+    backend = {"llama.cpp": "llamacpp", "llama-server": "llamacpp", "llama": "llamacpp"}.get(backend, backend)
+    if backend == "llamacpp":
+        section = cfg.get("llamacpp") or {}
+        exe = os.environ.get("LLAMA_SERVER_BIN") or section.get("bin") or "llama-server"
+        return _capture_version([str(exe), "--version"])
+    if backend == "strata":
+        section = cfg.get("strata") or {}
+        exe = os.environ.get("STRATA_BIN") or section.get("bin")
+        if not exe:
+            try:
+                exe = backends.resolve_strata_cmd(None)
+            except Exception:
+                exe = "strata"
+        return _capture_version([str(exe), "--version"]) or _capture_version([str(exe), "version"])
+    return None
+
+
 def _collect_env_fingerprint(cfg: dict, meta: dict | None = None) -> dict:
     """Snapshot the machine/backend so tune results are comparable across setups."""
     gpu_name = None
@@ -68,11 +168,15 @@ def _collect_env_fingerprint(cfg: dict, meta: dict | None = None) -> dict:
             if len(parts) >= 2 and parts[0] and parts[1]:
                 gpu_name, driver_version = parts[0], parts[1]
                 break
+    if gpu_name is None or driver_version is None:
+        rocm_name, rocm_driver = _rocm_gpu_fingerprint()
+        gpu_name = gpu_name or rocm_name
+        driver_version = driver_version or rocm_driver
     return {
         "cpu_count": os.cpu_count(),
         "backend": cfg.get("backend"),
         "gpu_name": gpu_name,
         "driver_version": driver_version,
-        "backend_version": (meta or {}).get("backend_version"),
+        "backend_version": _backend_version(cfg, meta),
     }
 

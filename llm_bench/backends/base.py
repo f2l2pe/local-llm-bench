@@ -6,8 +6,11 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 BACKENDS = ("unsloth", "llamacpp", "openai", "strata")
@@ -81,9 +84,27 @@ def translate_payload(payload: dict, caps: set[str] | None = None) -> tuple[list
             warns.append("this llama-server has no --spec-type; ngram speculation skipped")
 
     extra = payload.get("llama_extra_args") or []
-    if caps is not None and "--moe-cache-mib" in extra and not has("--moe-cache-mib"):
-        warns.append("this llama-server has no --moe-cache-mib; ignoring")
-    flags += [str(x) for x in extra]
+    warned_moe_cache = False
+    warned_moe_share = False
+    i = 0
+    while i < len(extra):
+        tok = str(extra[i])
+        flag = tok.split("=", 1)[0]
+        if flag in ("--moe-cache-mib", "--moe-cache-cpu-share") and not has(flag):
+            if flag == "--moe-cache-mib" and not warned_moe_cache:
+                warns.append("this llama-server has no --moe-cache-mib; ignoring")
+                warned_moe_cache = True
+            elif flag == "--moe-cache-cpu-share" and not warned_moe_share:
+                warns.append("this llama-server has no --moe-cache-cpu-share; ignoring")
+                warned_moe_share = True
+            # Drop the flag and its paired value (if it is a separate token).
+            if "=" not in tok and i + 1 < len(extra) and not str(extra[i + 1]).startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        flags.append(tok)
+        i += 1
     return flags, warns
 
 
@@ -139,6 +160,79 @@ def _gpu_total_used_mib() -> int | None:
 
 
 _WIN_COUNTER_UNAVAILABLE = False
+
+
+def _wait_port_closed(host: str, port: int, timeout: float = 10.0) -> bool:
+    """Wait until nothing accepts TCP connections on host:port (best effort)."""
+    target = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                if sock.connect_ex((target, int(port))) != 0:
+                    return True
+        except OSError:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def terminate_process_tree(proc: subprocess.Popen | None, *, timeout: float = 15.0) -> None:
+    """Terminate a server process and its children, then reap it (cross-platform)."""
+    if proc is None:
+        return
+    try:
+        alive = proc.poll() is None
+    except Exception:
+        alive = True
+    if not alive:
+        try:
+            proc.wait(timeout=timeout)
+        except Exception:
+            pass
+        return
+    if alive and os.name == "nt":
+        # Kill the whole child tree (wrappers such as cmd.exe/strata.cmd can orphan children).
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=max(5.0, timeout),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    elif alive:
+        # POSIX: signal the process group created via start_new_session=True.
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    if alive and os.name != "nt":
+        try:
+            if proc.poll() is None:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
 
 
 def _windows_process_vram_mib(pid: int) -> int | None:

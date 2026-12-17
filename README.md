@@ -50,7 +50,7 @@ Or set it once in `config.json` (`"backend": "llamacpp"`) or `BENCH_BACKEND=llam
 | --- | --- |
 | `bin` | Path to `llama-server` (or `LLAMA_SERVER_BIN`). Default: looked up on `PATH`. |
 | `port` | Port to serve on. Default 8080. |
-| `manage` | `true` (default): the benchmark launches and relaunches the server with each tuned config. `false`: attach to a server you already started; load settings are not applied, so tuning is meaningless in this mode. |
+| `manage` | `true` (default): the benchmark launches and relaunches the server with each tuned config. `false`: attach to a server you already started; load settings are not applied, so Phase 1 (`tune` / `sweep`) and `probe --model` are refused with exit code 2. |
 | `extra_args` | Extra flags appended to every launch. |
 | `load_timeout` | Seconds to wait for the model to load (includes `-hf` downloads). Default 900. |
 
@@ -58,9 +58,13 @@ Roster entries work unchanged (`repo` + `quant` become `-hf repo:quant`). For a 
 
 Differences from Unsloth:
 - Tuning maps to `-ngl`, `--n-cpu-moe`, `-ctk/-ctv`, `-c`, `-t`. MTP speculative modes are Unsloth-only and skipped; `ngram` maps to `--spec-type ngram-mod`.
-- VRAM is measured per process on Windows (any GPU vendor, via performance counters), otherwise from `nvidia-smi` or `rocm-smi` as the increase over the pre-launch baseline. If none is available the VRAM cap cannot be enforced and a tune result may exceed it.
+- VRAM is measured per process on Windows (any GPU vendor, via performance counters), otherwise from `nvidia-smi` or `rocm-smi` as the increase over the pre-launch baseline. If none is available the VRAM cap cannot be enforced; tune results are tagged `vram_unknown` and may exceed the cap. The tune JSON records `gpu_name`, `driver_version`, and `backend_version` in `env` when detectable.
 - The server log is written to `logs/llama-server.log` (gitignored).
 - Results record `"backend"` in their meta line. Scores from different backends use the same suite version but different sampling stacks, so compare them with care.
+
+### Strata backend
+
+`--backend strata` manages `strata serve` itself and patches a saved Strata expert profile per trial (no API key needed; `strata.cmd` is auto-discovered from Unsloth's `active.json`, or set `strata.bin` / `STRATA_BIN`). Use `--strata-profile path.json` (or `strata.profile`) to supply a specific profile. Strata supports `k8v4` KV, `--vram-reserve-mib` fitting with a default 64 MiB safety headroom, and avoids `load_mode` / thread sweeps. On exit the full process tree is terminated and the port is released. As with llama.cpp, `strata.manage: false` puts the backend in attach mode and refuses Phase 1 and `probe --model` with exit code 2.
 
 ### OpenAI-compatible servers
 
@@ -158,10 +162,25 @@ Example leaderboard output (illustrative values, not real results):
 
 ## Two-phase workflow
 
-1. **Phase 1, speed tuning** (`bench.py tune`): staged coordinate search under `--vram-cap-mib` across offload (`n_cpu_moe` for MoE, `gpu_layers` for dense), `cache_type_kv` (`q4_0,q8_0,f16`), `speculative_type` (`none,ngram,mtp,mtp+ngram`), `spec_draft_n_max` (`2,3,4`), `load_mode` (`mmap,auto`) and `threads`. The binary-search offload bound is `--max-offload` (default 64 for MoE, 99 for dense layers) when `--offload-grid` is not set. Saves `tune/<tag>.json` with a `best_payload`.
+1. **Phase 1, speed tuning** (`bench.py tune`): staged coordinate search under `--vram-cap-mib` across offload (`n_cpu_moe` for MoE, `gpu_layers` for dense), `cache_type_kv` (`q4_0,q8_0,f16`; Strata also supports `k8v4`), `speculative_type` (`none,ngram,mtp,mtp+ngram`), `spec_draft_n_max` (`2,3,4`), `load_mode` (`mmap,auto`) and `threads`. The binary-search offload bound is `--max-offload` (default 64 for MoE, 99 for dense layers) when `--offload-grid` is not set. Saves `tune/<tag>.json` with a `best_payload`.
 2. **Phase 2, task suite** (`bench.py run --tune-file tune/<tag>.json`): loads `best_payload` and runs the suite. The unmanaged `openai` backend skips Phase 1 and runs without a tune file against its already-loaded model.
 
-`pipeline.py` runs both phases for every roster entry (`--only TAG,...`, `--priority`, `--phase 1|2|both`, `--list`). For `openai`, use `--phase 2 --only <tag>` (or a single priority tag) because all roster entries would target the same externally loaded model.
+`pipeline.py` runs both phases for every roster entry (`--only TAG,...`, `--priority`, `--phase 1|2|both`, `--list`). For `openai`, use `--phase 2 --only <tag>` (or a single priority tag) because all roster entries would target the same externally loaded model. `pipeline.py` exits nonzero when any phase fails.
+
+### Tuning options
+
+`bench.py tune` (and the matching `pipeline.py --phase 1` flags) supports:
+
+- `--min-decode-tps N`: reject candidates below `N` decode tok/s (near-threshold results are re-probed with extra samples before deciding).
+- `--moe-cache-mib off,auto,2048,3072` and `--moe-cache-cpu-share F`: sweep MoE expert GPU cache settings when `n_cpu_moe > 0`. Unsupported flags are dropped with a warning on older `llama-server` builds.
+- `--kv-levels q8_0,f16,k8v4`: allowed KV cache types. Strata also auto-adds `k8v4` for the default `q8_0,f16` set.
+- `--quality-gate`: run Gate 1 code/loop checks on `q4_0` KV candidates and, when a judge is configured, Gate 2 degradation checks. Missing/failed `q8_0` baselines and judge errors fail closed (the candidate is marked `quality_failed`).
+- `--vram-headroom-mib N`: subtract headroom from `--vram-cap-mib` (default `64` for Strata, `0` otherwise). `--fast` reduces probes/refinement passes for quicker rough tuning.
+- `--better-margin M`, `--q4-turn-margin M`, `--f16-turn-margin M`, `--showdown-q4-win-margin M`, `--showdown-f16-tolerance M`: tune the incumbent/showdown selection margins; defaults are recorded under `tuning_margins` in the tune JSON.
+- `--strata-profile PATH`: optional Strata run-config JSON for `--backend strata` (also supported by `sweep` and `pipeline.py`).
+- `--resume`: restore a partial run only when the model, quant, probe signature, and all tuning options match; transient load/probe errors are never cached.
+
+When `--ctx` is small, mid/long prefill probes are clamped or skipped so they cannot exceed the configured context.
 
 Raw samples go to `results/<tag>.jsonl` (one meta line, then one line per sample). Generated code and agent workspaces go to `runs/<tag>/<task>/s<i>/`. These directories are gitignored.
 

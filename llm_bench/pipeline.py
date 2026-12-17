@@ -76,6 +76,8 @@ def phase1(
         cmd.append("--long-prefill-probe")
     if getattr(args, "quality_gate", False):
         cmd.append("--quality-gate")
+    if getattr(args, "fast", False):
+        cmd.append("--fast")
     for flag, val in [
         ("--kv-levels", args.kv_levels),
         ("--spec-modes", args.spec_modes),
@@ -86,7 +88,13 @@ def phase1(
         ("--moe-cache-mib", getattr(args, "moe_cache_mib", None)),
         ("--moe-cache-cpu-share", getattr(args, "moe_cache_cpu_share", None)),
         ("--vram-cap-mib", args.vram_cap_mib),
+        ("--vram-headroom-mib", getattr(args, "vram_headroom_mib", None)),
         ("--probes", args.probes),
+        ("--better-margin", getattr(args, "better_margin", None)),
+        ("--q4-turn-margin", getattr(args, "q4_turn_margin", None)),
+        ("--f16-turn-margin", getattr(args, "f16_turn_margin", None)),
+        ("--showdown-q4-win-margin", getattr(args, "showdown_q4_win_margin", None)),
+        ("--showdown-f16-tolerance", getattr(args, "showdown_f16_tolerance", None)),
         ("--top-p", args.top_p),
         ("--top-k", args.top_k),
         ("--min-p", args.min_p),
@@ -160,7 +168,7 @@ def _has_plan_samples(results_path: Path) -> bool:
     return False
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser(description="Two-phase local LLM benchmark driver.")
     ap.add_argument("--models", default=None, help="Roster JSON (default: $BENCH_MODELS, models.json, else models.example.json)")
     ap.add_argument("--backend", choices=list(backends.BACKENDS), default=None, help="Inference backend (default: config.json / $BENCH_BACKEND / unsloth)")
@@ -194,7 +202,14 @@ def main() -> None:
     ap.add_argument("--moe-cache-mib", default=None)
     ap.add_argument("--moe-cache-cpu-share", type=float, default=None)
     ap.add_argument("--vram-cap-mib", type=int, default=None)
+    ap.add_argument("--vram-headroom-mib", type=int, default=None)
     ap.add_argument("--probes", type=int, default=None)
+    ap.add_argument("--fast", action="store_true", help="Lighter Phase 1 probing/refinement for faster rough tuning")
+    ap.add_argument("--better-margin", type=float, default=None)
+    ap.add_argument("--q4-turn-margin", type=float, default=None)
+    ap.add_argument("--f16-turn-margin", type=float, default=None)
+    ap.add_argument("--showdown-q4-win-margin", type=float, default=None)
+    ap.add_argument("--showdown-f16-tolerance", type=float, default=None)
     ap.add_argument("--top-p", type=float, default=None)
     ap.add_argument("--top-k", type=int, default=None)
     ap.add_argument("--min-p", type=float, default=None)
@@ -223,7 +238,7 @@ def main() -> None:
         for m in ros["models"]:
             star = "*" if m["priority"] else " "
             print(f"{star} {m['tag']:<36} {m['repo']} [{m['quant']}] offload={m['offload']} role={m['role']}")
-        return
+        return 0
     only = {x.strip() for x in args.only.split(",") if x.strip()}
     models = [m for m in ros["models"] if not only or m["tag"] in only]
     unknown = only - {m["tag"] for m in ros["models"]}
@@ -263,8 +278,11 @@ def main() -> None:
                 failures.append("leaderboard")
     if failures:
         print(f"\nFAILURES: {', '.join(failures)}", flush=True)
+        print("ALL DONE", flush=True)
+        return 1
     print("ALL DONE", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
