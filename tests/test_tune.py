@@ -760,5 +760,122 @@ class TestPostShowdownAndMargins(unittest.TestCase):
         self.assertEqual(data["best"]["moe_cache_mib"], "2048")
 
 
+class TestMinDecodeTpsAndStrata(unittest.TestCase):
+    def test_min_decode_tps_rejects_slow_candidates(self):
+        args, td = _args("--vram-cap-mib", "13000", "--min-decode-tps", "70")
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            return {"model_identifier": "org/m", "resident_mib": 10000}
+
+        rc = _run_tune(args, fake_load, lambda *a, **k: _response(decode=65.0))
+        self.assertEqual(rc, 1)
+        data = _read(td)
+        self.assertIsNone(data["best"])
+        self.assertEqual(data["probe_sig"]["min_decode_tps"], 70.0)
+        for row in data["rows"]:
+            if row.get("decode_tps") is not None:
+                self.assertEqual(row["status"], "below_min_tps")
+                self.assertIsNone(row.get("turn_s"))
+                self.assertEqual(row["warning"], "decode_tps<70.0")
+
+    def test_min_decode_tps_selects_fast_candidate(self):
+        args, td = _args("--vram-cap-mib", "13000", "--min-decode-tps", "70",
+                         "--offload-grid", "0,4")
+        state: dict = {"last_moe": None}
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            state["last_moe"] = payload.get("n_cpu_moe", 0)
+            return {"model_identifier": "org/m", "resident_mib": 10000}
+
+        def fake_chat(*a, **k):
+            if state["last_moe"] == 0:
+                return _response(decode=82.0)
+            return _response(decode=55.0)
+
+        rc = _run_tune(args, fake_load, fake_chat)
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        self.assertEqual(data["best"]["n_cpu_moe"], 0)
+        self.assertGreaterEqual(data["best"]["decode_tps"], 70.0)
+
+    def test_strata_tune_skips_llamacpp_stages_and_sweeps_spec_cost(self):
+        args, td = _args("--vram-cap-mib", "13000", "--min-decode-tps", "70",
+                         "--kv-levels", "q8_0,f16", "--spec-modes", "none,mtp,ngram",
+                         "--draft-n", "2,3")
+        last_payload: dict = {}
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            last_payload.clear()
+            last_payload.update(payload)
+            return {"model_identifier": "org/m", "resident_mib": 11800}
+
+        def fake_chat(*a, **k):
+            spec = last_payload.get("spec", last_payload.get("speculative_type"))
+            if spec == "none":
+                return _response(decode=75.0)
+            if spec == "mtp" and last_payload.get("spec_cost"):
+                return _response(decode=92.0)
+            return _response(decode=88.0)
+
+        cfg = {"base_url": "http://x/v1", "api_key": "strata", "backend": "strata"}
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", fake_chat):
+            rc = bench.cmd_tune(args, cfg)
+
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        for row in data["rows"]:
+            self.assertNotIn(row.get("stage"), ("offload_bs", "load_mode", "moe_cache"))
+        self.assertEqual(data["best"]["spec"], "mtp")
+        self.assertEqual(data["best_payload"]["vram_reserve_mib"], 1280)
+        self.assertIs(data["best_payload"]["spec_cost"], True)
+
+    def test_min_decode_tps_rescued_by_mtp_stage(self):
+        args, td = _args("--vram-cap-mib", "13000", "--min-decode-tps", "70",
+                         "--kv-levels", "q8_0", "--spec-modes", "none,mtp", "--draft-n", "3")
+        last_payload: dict = {}
+
+        def fake_load(base_url, api_key, payload, timeout=180):
+            last_payload.clear()
+            last_payload.update(payload)
+            return {"model_identifier": "org/m", "resident_mib": 11500}
+
+        def fake_chat(*a, **k):
+            spec = last_payload.get("speculative_type")
+            return _response(decode=95.0 if spec == "mtp" else 58.0)
+
+        cfg = {"base_url": "http://x/v1", "api_key": "strata", "backend": "strata"}
+        with mock.patch.object(bench.uc, "load_model", fake_load), \
+             mock.patch.object(bench.uc, "get_status", lambda *a, **k: {}), \
+             mock.patch.object(bench.uc, "chat_complete", fake_chat):
+            rc = bench.cmd_tune(args, cfg)
+
+        self.assertEqual(rc, 0)
+        data = _read(td)
+        self.assertEqual(data["best"]["spec"], "mtp")
+        self.assertGreaterEqual(data["best"]["decode_tps"], 70.0)
+
+    def test_pipeline_phase1_forwards_min_decode_tps_and_strata_profile(self):
+        ns = Namespace(
+            backend="strata", ctx=32768, temp=0.2, seed=1000, reasoning_effort=None,
+            offload_grid=None, max_offload=None, allow_q4_kv=False, resume=False,
+            long_prefill_probe=False, quality_gate=False, kv_levels=None,
+            spec_modes=None, draft_n=None, load_modes=None, threads=None,
+            threads_batch=None, moe_cache_mib=None, moe_cache_cpu_share=None,
+            vram_cap_mib=13000, min_decode_tps=70.0, strata_profile="p.json",
+            probes=None, top_p=None, top_k=None, min_p=None, presence_penalty=None,
+            max_refine_passes=None, showdown_top_k=None, showdown_probes=None,
+        )
+        captured = {}
+        with mock.patch.object(pipeline, "_run", side_effect=lambda cmd, _what: captured.setdefault("cmd", cmd) or 0):
+            pipeline.phase1("t", "org/m", "Q", "moe", ns)
+        cmd = captured["cmd"]
+        self.assertIn("--min-decode-tps", cmd)
+        self.assertEqual(cmd[cmd.index("--min-decode-tps") + 1], "70.0")
+        self.assertIn("--strata-profile", cmd)
+        self.assertEqual(cmd[cmd.index("--strata-profile") + 1], "p.json")
+
+
 if __name__ == "__main__":
     unittest.main()

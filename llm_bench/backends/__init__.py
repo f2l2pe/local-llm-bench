@@ -22,8 +22,38 @@ from llm_bench.backends.base import (
 )
 from llm_bench.backends.llamacpp import LlamaCppBackend
 from llm_bench.backends.openai import OpenAIBackend
+from llm_bench.backends.strata import (
+    StrataBackend,
+    discover_strata_profile,
+    resolve_strata_cmd,
+    translate_strata_payload,
+)
 
-_ACTIVE: LlamaCppBackend | None = None
+__all__ = [
+    "BACKENDS",
+    "DEFAULT_OPENAI_BASE_URL",
+    "LOG_DIR",
+    "ROOT",
+    "_WIN_COUNTER_UNAVAILABLE",
+    "_gpu_total_used_mib",
+    "_run_text",
+    "_windows_process_vram_mib",
+    "parse_caps",
+    "parse_nvidia_smi",
+    "parse_rocm_smi",
+    "resolve_backend_name",
+    "translate_payload",
+    "LlamaCppBackend",
+    "OpenAIBackend",
+    "StrataBackend",
+    "discover_strata_profile",
+    "resolve_strata_cmd",
+    "translate_strata_payload",
+    "active",
+    "configure",
+]
+
+_ACTIVE: LlamaCppBackend | StrataBackend | None = None
 
 
 def configure(cfg: dict, override: str | None = None) -> str:
@@ -54,6 +84,18 @@ def configure(cfg: dict, override: str | None = None) -> str:
         os.environ["UNSLOTH_API_URL"] = be.base_url  # read by scripts/run_local.py
         os.environ["UNSLOTH_API_KEY"] = be.api_key
         return name
+    if name == "strata":
+        be = StrataBackend(cfg.get("strata"))
+        _ACTIVE = be
+        uc.set_backend(be)
+        cfg["base_url"] = be.base_url
+        cfg["api_key"] = (cfg.get("strata") or {}).get("api_key") or "strata"  # strata ignores it unless configured
+        # Child processes (scripts/run_local.py) inherit these.
+        os.environ["BENCH_BACKEND"] = "strata"
+        os.environ["UNSLOTH_BASE_URL"] = be.base_url
+        os.environ["UNSLOTH_API_URL"] = be.base_url  # read by scripts/run_local.py
+        os.environ["UNSLOTH_API_KEY"] = cfg["api_key"]
+        return name
     be = LlamaCppBackend(cfg.get("llamacpp"))
     _ACTIVE = be
     uc.set_backend(be)
@@ -67,5 +109,5 @@ def configure(cfg: dict, override: str | None = None) -> str:
     return name
 
 
-def active() -> LlamaCppBackend | None:
+def active() -> LlamaCppBackend | StrataBackend | None:
     return _ACTIVE

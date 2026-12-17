@@ -90,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--top-k", type=int, default=None)
     pr.add_argument("--min-p", type=float, default=None)
     pr.add_argument("--presence-penalty", type=float, default=None)
+    pr.add_argument("--strata-profile", default=None, help="Optional Strata run-config JSON path for --backend strata")
 
     sw = sub.add_parser("sweep", help="Sweep n_cpu_moe and speculative decoding settings.")
     sw.add_argument("--model", required=True, help="HF repo ID")
@@ -134,6 +135,8 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--yarn-orig-ctx", type=int, default=None, help="Inject YaRN only when --ctx exceeds this")
     tn.add_argument("--vram-cap-mib", type=int, default=roster.load_cap_default(),
                     help="Max resident VRAM in MiB (default: models.json vram_cap_mib / $UNSLOTH_VRAM_CAP_MIB / 12250)")
+    tn.add_argument("--min-decode-tps", type=float, default=None, help="Minimum acceptable decode throughput in tok/s (candidates below fail)")
+    tn.add_argument("--strata-profile", default=None, help="Optional Strata run-config JSON path for --backend strata")
     tn.add_argument("--ctx", type=int, default=32768)
     tn.add_argument("--probes", type=int, default=2)
     tn.add_argument("--objective-prefill-tok", type=int, default=2048)

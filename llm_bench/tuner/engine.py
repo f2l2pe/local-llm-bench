@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import os
-import time
 from pathlib import Path
 
-from llm_bench import backends, judge, roster
+from llm_bench import judge
 from llm_bench._compat import bench_attr
 from llm_bench.backends import unsloth as uc
-from llm_bench.config import _atomic_write_json, _collect_env_fingerprint, _fmt_num, get_root_dir
+from llm_bench.config import _atomic_write_json, _collect_env_fingerprint, _fmt_num
 from llm_bench.tuner.offload import _refuse_unmanaged, eval_with_backoff, find_min_fitting_offload, row_over_vram
-from llm_bench.tuner.payload import MID_CONTEXT_PROMPT, build_load_payload
-from llm_bench.tuner.probe import _measure_probe, _quality_gate_decide, _run_quality_probe, estimated_turn_s
+from llm_bench.tuner.payload import build_load_payload
+from llm_bench.tuner.probe import _measure_probe, _quality_gate_decide, _run_quality_probe
 
 def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     """Phase 1: granular coupled search for the fastest load config under the VRAM cap."""
@@ -46,6 +44,20 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
         if len(kept) != len(spec_modes):
             print("[tune] llama.cpp backend: dropping MTP speculative modes (Unsloth-only)", flush=True)
         spec_modes = kept or ["none"]
+    is_strata = cfg.get("backend") == "strata"
+    min_decode_tps = getattr(args, "min_decode_tps", None)
+    strata_profile = getattr(args, "strata_profile", None)
+    if is_strata:
+        norm_spec_modes: list[str] = []
+        for m in spec_modes:
+            if m == "ngram":
+                continue
+            mapped = "mtp" if m == "mtp+ngram" else m
+            if mapped not in norm_spec_modes:
+                norm_spec_modes.append(mapped)
+        spec_modes = norm_spec_modes or ["none"]
+        if args.kv_levels == "q8_0,f16" and "k8v4" not in kv_levels:
+            kv_levels.append("k8v4")
     draft_n_list = [int(x.strip()) for x in args.draft_n.split(",") if x.strip()]
     load_modes = [x.strip() for x in args.load_modes.split(",") if x.strip()]
     threads_arg = getattr(args, "threads", None)
@@ -86,6 +98,12 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     if moe_cache_arg:
         probe_sig["moe_cache_mib"] = moe_cache_arg
         probe_sig["moe_cache_cpu_share"] = moe_cache_cpu_share
+    if min_decode_tps is not None:
+        probe_sig["min_decode_tps"] = float(min_decode_tps)
+    if is_strata:
+        probe_sig["backend"] = "strata"
+    if strata_profile:
+        probe_sig["strata_profile"] = strata_profile
 
     def make_cfg(
         offload_val: int,
@@ -96,6 +114,8 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
         threads: int,
         moe_cache_mib: str | None = None,
         moe_cache_share: float | None = None,
+        vram_reserve_mib: int | None = None,
+        spec_cost: bool | None = None,
     ) -> dict:
         n_cpu_moe = offload_val if axis == "moe" else 0
         gpu_layers = 99 if axis == "moe" else offload_val
@@ -112,6 +132,9 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             "threads_batch": threads_batch,
             "moe_cache_mib": moe_cache_mib,
             "moe_cache_cpu_share": moe_cache_share if moe_cache_mib else None,
+            "vram_reserve_mib": vram_reserve_mib,
+            "spec_cost": spec_cost,
+            "strata_profile": strata_profile,
         }
 
     def _payload_for(c: dict) -> dict:
@@ -130,6 +153,9 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             yarn_orig_ctx=getattr(args, "yarn_orig_ctx", None),
             moe_cache_mib=c.get("moe_cache_mib"),
             moe_cache_cpu_share=c.get("moe_cache_cpu_share"),
+            vram_reserve_mib=c.get("vram_reserve_mib"),
+            spec_cost=c.get("spec_cost"),
+            strata_profile=c.get("strata_profile"),
         )
 
     def _key(c: dict) -> tuple:
@@ -137,6 +163,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             c["n_cpu_moe"], c["gpu_layers"], c["kv"], c["spec"], c["draft_n"],
             c["load_mode"], c["threads"], c.get("threads_batch"),
             c.get("moe_cache_mib"), c.get("moe_cache_cpu_share"),
+            c.get("vram_reserve_mib"), c.get("spec_cost"),
         )
 
     def _load_key(c: dict) -> tuple:
@@ -146,10 +173,12 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
 
     def _label(stage: str, c: dict) -> str:
         mc_str = f" moe_cache={c['moe_cache_mib']}" if c.get("moe_cache_mib") else ""
+        vr_str = f" vram_res={c['vram_reserve_mib']}" if c.get("vram_reserve_mib") is not None else ""
+        sc_str = f" spec_cost={int(bool(c['spec_cost']))}" if c.get("spec_cost") is not None else ""
         return (
             f"[{stage}] kv={c['kv']} spec={c['spec']} draft_n={c['draft_n']} "
             f"moe={c['n_cpu_moe']} gl={c['gpu_layers']} load={c['load_mode']} "
-            f"t={c['threads']}/tb={c.get('threads_batch')}{mc_str}"
+            f"t={c['threads']}/tb={c.get('threads_batch')}{mc_str}{vr_str}{sc_str}"
         )
 
     def eval_load_only(stage: str, c: dict, *, bypass_cache: bool = False) -> dict:
@@ -283,6 +312,11 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                 f"{args.vram_cap_mib} MiB (over_vram at generation peak)",
                 flush=True,
             )
+        if min_decode_tps is not None and row.get("status") == "ok":
+            if (row.get("decode_tps") or 0.0) < min_decode_tps:
+                row["status"] = "below_min_tps"
+                row["turn_s"] = None
+                row["warning"] = f"decode_tps<{min_decode_tps}"
         if args.quality_gate and row.get("status") == "ok":
             include_reasoning = judge_cfg is not None
             if c["kv"] == "q8_0" and q8_baseline_probe is None:
@@ -305,9 +339,15 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     default_margin = 0.03 if getattr(args, "probes", 2) <= 2 else 0.02
 
     def _better(cand: dict, incumbent: dict | None, margin: float = default_margin) -> bool:
+        if cand.get("status") == "below_min_tps" and isinstance(cand.get("decode_tps"), (int, float)):
+            if incumbent is None:
+                return False
+            if incumbent.get("status") == "below_min_tps" and isinstance(incumbent.get("decode_tps"), (int, float)):
+                return cand["decode_tps"] > incumbent["decode_tps"] * (1.0 + max(0.0, margin))
+            return False
         if cand.get("status") != "ok" or cand.get("turn_s") is None:
             return False
-        if incumbent is None or incumbent.get("turn_s") is None:
+        if incumbent is None or incumbent.get("status") != "ok" or incumbent.get("turn_s") is None:
             return True
         eff_margin = margin
         if cand.get("kv") == "q4_0" and incumbent.get("kv") != "q4_0":
@@ -407,10 +447,23 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                             flush=True,
                         )
                 probed.append(row)
+            if row.get("status") == "below_min_tps":
+                break
             if _better(row, best):
                 best = row
 
-    if offload_grid:
+    if is_strata:
+        for res_mib in (1280, 2048, 2560, 3072, 3584, 4096, 5120):
+            row = eval_candidate(
+                "strata_fit",
+                make_cfg(0, base_kv, base_spec, base_draft, base_load, base_threads, vram_reserve_mib=res_mib),
+            )
+            if row.get("status") == "ok":
+                best = row
+                break
+            if row.get("status") == "below_min_tps":
+                break
+    elif offload_grid:
         # An explicit grid is authoritative: evaluate exactly these values, best first.
         grid_sorted = sorted(set(offload_grid), reverse=(axis == "layers"))
         for val in grid_sorted:
@@ -436,27 +489,52 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
         if best is None and m_min is not None:
             _probe_around(m_min)
 
-    if best is None:
+    def _fail_no_fitting() -> int:
         out_data = {
             "tag": args.tag, "model": args.model, "quant": args.quant,
             "vram_cap_mib": args.vram_cap_mib, "best": None, "best_payload": None,
             "probe_sig": probe_sig,
             "env": _collect_env_fingerprint(cfg),
             "rows": rows,
+            **({"min_decode_tps": min_decode_tps} if min_decode_tps is not None else {}),
         }
         _atomic_write_json(out_file, out_data)
         if partial_file.exists():
             partial_file.unlink()
         print(f"No fitting config found for {args.tag}; saved {out_file}", flush=True)
+        if min_decode_tps is not None:
+            fastest = max(
+                (r["decode_tps"] for r in rows if isinstance(r.get("decode_tps"), (int, float))),
+                default=None,
+            )
+            print(f"[tune] No config met min_decode_tps={min_decode_tps} (fastest observed: {fastest} tok/s)", flush=True)
         return 1
+
+    if best is None and min_decode_tps is not None:
+        slow_fits = [
+            r for r in rows
+            if r.get("status") == "below_min_tps" and isinstance(r.get("decode_tps"), (int, float))
+        ]
+        if slow_fits:
+            # Keep the fastest VRAM-fitting row as a seed so later stages (MTP, threads, moe_cache)
+            # get a chance to lift decode_tps above min_decode_tps before failing.
+            best = max(slow_fits, key=lambda r: r["decode_tps"])
+
+    if best is None:
+        return _fail_no_fitting()
 
     # ---------------------------------------------------------- Stage 1b: KV quantization
     for kv in kv_levels:
         if kv == best["kv"]:
             continue
         cand = make_cfg(best["offload"], kv, best["spec"], best["draft_n"] or base_draft,
-                        best["load_mode"], best["threads"])
-        row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "kv", cand, axis)
+                        best["load_mode"], best["threads"],
+                        vram_reserve_mib=best.get("vram_reserve_mib"),
+                        spec_cost=best.get("spec_cost"))
+        if is_strata:
+            row = eval_candidate("kv", cand)
+        else:
+            row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "kv", cand, axis)
         if _better(row, best):
             best = row
     # The Gate 2 judge is only needed for q4_0 quality checks, which all happen in the KV
@@ -484,7 +562,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             )
             cand["threads_batch"] = best.get("threads_batch")
             row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, spec_stage, cand, axis)
-            if row.get("status") != "ok":
+            if row.get("status") not in ("ok", "below_min_tps"):
                 continue
 
             backed_off_to_cpu = (
@@ -553,54 +631,94 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                 if _better(row, best, margin=0.0):
                     best = row
 
-    _eval_spec_and_draft("spec", "draft_n")
-
-    # ---------------------------------------------------------- Stage 3b: load mode
-    for lm in load_modes:
-        if lm == best["load_mode"]:
-            continue
-        cand = make_cfg(best["offload"], best["kv"], best["spec"], best["draft_n"],
-                        lm, best["threads"])
-        row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "load_mode", cand, axis)
-        if _better(row, best):
-            best = row
-
-    # ---------------------------------------------------------- Stage 4: thread decoupling
-    has_cpu_offload = (best["n_cpu_moe"] > 0) or (axis == "layers" and best["gpu_layers"] < 99)
-    if has_cpu_offload:
-        # An explicit single --threads override means "use this" not "sweep it".
-        if skip_sweep:
-            best["threads_batch"] = None
-        else:
-            for th in sweep:
-                if th == best["threads"] and eff_threads_batch == best.get("threads_batch"):
+    if is_strata:
+        for spec in spec_modes:
+            if spec == best["spec"]:
+                continue
+            cand = make_cfg(
+                0, best["kv"], spec, best["draft_n"] or base_draft,
+                best["load_mode"], best["threads"],
+                vram_reserve_mib=best.get("vram_reserve_mib"),
+                spec_cost=best.get("spec_cost"),
+            )
+            row = eval_candidate("spec", cand)
+            if _better(row, best):
+                best = row
+        if best["spec"] and "mtp" in best["spec"]:
+            for dn in draft_n_list:
+                if dn == best["draft_n"]:
                     continue
-                cand = make_cfg(best["offload"], best["kv"], best["spec"], best["draft_n"],
-                                best["load_mode"], th)
-                cand["threads_batch"] = eff_threads_batch
-                row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "threads", cand, axis)
+                cand = make_cfg(
+                    0, best["kv"], best["spec"], dn,
+                    best["load_mode"], best["threads"],
+                    vram_reserve_mib=best.get("vram_reserve_mib"),
+                    spec_cost=best.get("spec_cost"),
+                )
+                row = eval_candidate("draft_n", cand)
+                if _better(row, best, margin=0.0):
+                    best = row
+            for sc in (True, False):
+                if sc == best.get("spec_cost"):
+                    continue
+                cand = make_cfg(
+                    0, best["kv"], best["spec"], best["draft_n"],
+                    best["load_mode"], best["threads"],
+                    vram_reserve_mib=best.get("vram_reserve_mib"),
+                    spec_cost=sc,
+                )
+                row = eval_candidate("spec_cost", cand)
                 if _better(row, best, margin=0.0):
                     best = row
     else:
-        # 100% GPU (or dense layers-only): fixed 6 threads, no sweep.
-        best["threads"] = threads_list[0] if threads_list else 6
-        best["threads_batch"] = None
+        _eval_spec_and_draft("spec", "draft_n")
 
-    # ---------------------------------------------------------- Stage 4b: MoE expert GPU cache
-    if axis == "moe" and best["n_cpu_moe"] > 0 and moe_cache_levels:
-        for mc in moe_cache_levels:
-            mc_share = moe_cache_cpu_share if mc else None
-            if mc == best.get("moe_cache_mib") and mc_share == best.get("moe_cache_cpu_share"):
+    # ---------------------------------------------------------- Stage 3b: load mode
+    if not is_strata:
+        for lm in load_modes:
+            if lm == best["load_mode"]:
                 continue
-            cand = make_cfg(
-                best["offload"], best["kv"], best["spec"], best["draft_n"],
-                best["load_mode"], best["threads"],
-                moe_cache_mib=mc, moe_cache_share=mc_share,
-            )
-            cand["threads_batch"] = best.get("threads_batch")
-            row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "moe_cache", cand, axis)
-            if _better(row, best, margin=0.0):
+            cand = make_cfg(best["offload"], best["kv"], best["spec"], best["draft_n"],
+                            lm, best["threads"])
+            row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "load_mode", cand, axis)
+            if _better(row, best):
                 best = row
+
+        # ---------------------------------------------------------- Stage 4: thread decoupling
+        has_cpu_offload = (best["n_cpu_moe"] > 0) or (axis == "layers" and best["gpu_layers"] < 99)
+        if has_cpu_offload:
+            # An explicit single --threads override means "use this" not "sweep it".
+            if skip_sweep:
+                best["threads_batch"] = None
+            else:
+                for th in sweep:
+                    if th == best["threads"] and eff_threads_batch == best.get("threads_batch"):
+                        continue
+                    cand = make_cfg(best["offload"], best["kv"], best["spec"], best["draft_n"],
+                                    best["load_mode"], th)
+                    cand["threads_batch"] = eff_threads_batch
+                    row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "threads", cand, axis)
+                    if _better(row, best, margin=0.0):
+                        best = row
+        else:
+            # 100% GPU (or dense layers-only): fixed 6 threads, no sweep.
+            best["threads"] = threads_list[0] if threads_list else 6
+            best["threads_batch"] = None
+
+        # ---------------------------------------------------------- Stage 4b: MoE expert GPU cache
+        if axis == "moe" and best["n_cpu_moe"] > 0 and moe_cache_levels:
+            for mc in moe_cache_levels:
+                mc_share = moe_cache_cpu_share if mc else None
+                if mc == best.get("moe_cache_mib") and mc_share == best.get("moe_cache_cpu_share"):
+                    continue
+                cand = make_cfg(
+                    best["offload"], best["kv"], best["spec"], best["draft_n"],
+                    best["load_mode"], best["threads"],
+                    moe_cache_mib=mc, moe_cache_share=mc_share,
+                )
+                cand["threads_batch"] = best.get("threads_batch")
+                row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "moe_cache", cand, axis)
+                if _better(row, best, margin=0.0):
+                    best = row
 
     # ---------------------------------------------------------- Stage 5: coupled refinement
     def make_cfg_from_row(r: dict) -> dict:
@@ -616,86 +734,95 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             "threads_batch": r.get("threads_batch"),
             "moe_cache_mib": r.get("moe_cache_mib"),
             "moe_cache_cpu_share": r.get("moe_cache_cpu_share"),
+            "vram_reserve_mib": r.get("vram_reserve_mib"),
+            "spec_cost": r.get("spec_cost"),
+            "strata_profile": r.get("strata_profile"),
         }
 
-    for _pass in range(getattr(args, "max_refine_passes", 2)):
-        prev_key = _key(best)
-        prev_offload = best["offload"]
+    if not is_strata:
+        for _pass in range(getattr(args, "max_refine_passes", 2)):
+            prev_key = _key(best)
+            prev_offload = best["offload"]
 
-        # 1. Reclaim VRAM (step toward more GPU, up to 4 steps from fixed anchor).
-        anchor_more_gpu = best["offload"]
-        for step in range(1, 5):
-            val = anchor_more_gpu - step if axis == "moe" else anchor_more_gpu + step
-            if axis == "moe" and val < 0:
-                break
-            if axis == "layers" and val > 99:
-                break
-            cand = make_cfg(val, best["kv"], best["spec"], best["draft_n"],
-                            best["load_mode"], best["threads"],
-                            moe_cache_mib=best.get("moe_cache_mib"),
-                            moe_cache_share=best.get("moe_cache_cpu_share"))
-            cand["threads_batch"] = best.get("threads_batch")
-            row = eval_candidate("refine_offload", cand)
-            if row_over_vram(row):
-                break
-            if _better(row, best):
-                best = row
-            elif (
-                row.get("status") == "ok"
-                and row.get("turn_s") is not None
-                and best.get("turn_s") is not None
-                and row["turn_s"] > best["turn_s"] * 1.25
-            ):
-                # Steep regression when adding more GPU (likely VRAM spill); stop pushing.
-                break
-
-        # 2. Check 2 steps toward more CPU offload (from fixed anchor).
-        # For axis=="layers" at gl==99 (all-layers sentinel), stepping 98/97 is a no-op
-        # on any model with <99 layers and pollutes showdown with identical configs.
-        anchor_more_cpu = best["offload"]
-        if not (axis == "layers" and anchor_more_cpu == 99):
-            anchor_load_mib = best.get("load_resident_mib")
-            for step in (1, 2):
-                val = anchor_more_cpu + step if axis == "moe" else anchor_more_cpu - step
-                if val < 0:
-                    continue
+            # 1. Reclaim VRAM (step toward more GPU, up to 4 steps from fixed anchor).
+            anchor_more_gpu = best["offload"]
+            for step in range(1, 5):
+                val = anchor_more_gpu - step if axis == "moe" else anchor_more_gpu + step
+                if axis == "moe" and val < 0:
+                    break
+                if axis == "layers" and val > 99:
+                    break
                 cand = make_cfg(val, best["kv"], best["spec"], best["draft_n"],
                                 best["load_mode"], best["threads"],
                                 moe_cache_mib=best.get("moe_cache_mib"),
                                 moe_cache_share=best.get("moe_cache_cpu_share"))
                 cand["threads_batch"] = best.get("threads_batch")
                 row = eval_candidate("refine_offload", cand)
-                if (
-                    axis == "layers"
-                    and anchor_load_mib is not None
-                    and row.get("load_resident_mib") == anchor_load_mib
-                ):
+                if row_over_vram(row):
                     break
                 if _better(row, best):
                     best = row
+                elif (
+                    row.get("status") == "ok"
+                    and row.get("turn_s") is not None
+                    and best.get("turn_s") is not None
+                    and row["turn_s"] > best["turn_s"] * 1.25
+                ):
+                    # Steep regression when adding more GPU (likely VRAM spill); stop pushing.
+                    break
 
-        # 3. If offload changed, re-check spec and threads at the new offload.
-        if best["offload"] != prev_offload:
-            _eval_spec_and_draft("refine_spec", "refine_draft_n")
-
-            refine_cpu = (best["n_cpu_moe"] > 0) or (
-                axis == "layers" and best["gpu_layers"] < 99
-            )
-            if refine_cpu and not skip_sweep:
-                for th in sweep:
-                    if th == best["threads"] and eff_threads_batch == best.get("threads_batch"):
+            # 2. Check 2 steps toward more CPU offload (from fixed anchor).
+            # For axis=="layers" at gl==99 (all-layers sentinel), stepping 98/97 is a no-op
+            # on any model with <99 layers and pollutes showdown with identical configs.
+            anchor_more_cpu = best["offload"]
+            if not (axis == "layers" and anchor_more_cpu == 99):
+                anchor_load_mib = best.get("load_resident_mib")
+                for step in (1, 2):
+                    val = anchor_more_cpu + step if axis == "moe" else anchor_more_cpu - step
+                    if val < 0:
                         continue
-                    cand = make_cfg(best["offload"], best["kv"], best["spec"],
-                                    best["draft_n"], best["load_mode"], th,
+                    cand = make_cfg(val, best["kv"], best["spec"], best["draft_n"],
+                                    best["load_mode"], best["threads"],
                                     moe_cache_mib=best.get("moe_cache_mib"),
                                     moe_cache_share=best.get("moe_cache_cpu_share"))
-                    cand["threads_batch"] = eff_threads_batch
-                    row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "refine_threads", cand, axis)
-                    if _better(row, best, margin=0.0):
+                    cand["threads_batch"] = best.get("threads_batch")
+                    row = eval_candidate("refine_offload", cand)
+                    if (
+                        axis == "layers"
+                        and anchor_load_mib is not None
+                        and row.get("load_resident_mib") == anchor_load_mib
+                    ):
+                        break
+                    if row.get("status") == "below_min_tps":
+                        break
+                    if _better(row, best):
                         best = row
 
-        if _key(best) == prev_key:
-            break
+            # 3. If offload changed, re-check spec and threads at the new offload.
+            if best["offload"] != prev_offload:
+                _eval_spec_and_draft("refine_spec", "refine_draft_n")
+
+                refine_cpu = (best["n_cpu_moe"] > 0) or (
+                    axis == "layers" and best["gpu_layers"] < 99
+                )
+                if refine_cpu and not skip_sweep:
+                    for th in sweep:
+                        if th == best["threads"] and eff_threads_batch == best.get("threads_batch"):
+                            continue
+                        cand = make_cfg(best["offload"], best["kv"], best["spec"],
+                                        best["draft_n"], best["load_mode"], th,
+                                        moe_cache_mib=best.get("moe_cache_mib"),
+                                        moe_cache_share=best.get("moe_cache_cpu_share"))
+                        cand["threads_batch"] = eff_threads_batch
+                        row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "refine_threads", cand, axis)
+                        if _better(row, best, margin=0.0):
+                            best = row
+
+            if _key(best) == prev_key:
+                break
+
+    if best.get("status") != "ok" or best.get("turn_s") is None:
+        return _fail_no_fitting()
 
     # ---------------------------------------------------------- Stage 6: top-K showdown
     unique_ok: dict[tuple, dict] = {}
@@ -752,16 +879,21 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                             best["load_mode"], best["threads"],
                             moe_cache_mib=best.get("moe_cache_mib"),
                             moe_cache_share=best.get("moe_cache_cpu_share"),
+                            vram_reserve_mib=best.get("vram_reserve_mib"),
+                            spec_cost=best.get("spec_cost"),
                         )
                         cand["threads_batch"] = best.get("threads_batch")
-                        row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "post_draft_n", cand, axis)
+                        if is_strata:
+                            row = eval_candidate("post_draft_n", cand)
+                        else:
+                            row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "post_draft_n", cand, axis)
                         if _better(row, best, margin=0.0):
                             best = row
 
                 post_cpu = (best["n_cpu_moe"] > 0) or (
                     axis == "layers" and best["gpu_layers"] < 99
                 )
-                if post_cpu and not skip_sweep:
+                if not is_strata and post_cpu and not skip_sweep:
                     for th in sweep:
                         if th == best["threads"] and eff_threads_batch == best.get("threads_batch"):
                             continue
@@ -776,7 +908,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                         if _better(row, best, margin=0.0):
                             best = row
 
-                if axis == "moe" and best["n_cpu_moe"] > 0 and moe_cache_levels:
+                if not is_strata and axis == "moe" and best["n_cpu_moe"] > 0 and moe_cache_levels:
                     for mc in moe_cache_levels:
                         mc_share = moe_cache_cpu_share if mc else None
                         if mc == best.get("moe_cache_mib") and mc_share == best.get("moe_cache_cpu_share"):
@@ -812,6 +944,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
         "model": args.model,
         "quant": args.quant,
         "vram_cap_mib": args.vram_cap_mib,
+        **({"min_decode_tps": min_decode_tps} if min_decode_tps is not None else {}),
         "quality_risk": quality_risk,
         "objective": {
             "prefill_tok": args.objective_prefill_tok,

@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-BACKENDS = ("unsloth", "llamacpp", "openai")
+BACKENDS = ("unsloth", "llamacpp", "openai", "strata")
 DEFAULT_OPENAI_BASE_URL = "http://127.0.0.1:8080/v1"
 ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = ROOT / "logs"
@@ -19,7 +19,8 @@ LOG_DIR = ROOT / "logs"
 def resolve_backend_name(cfg: dict | None = None, override: str | None = None) -> str:
     """Precedence: explicit override > $BENCH_BACKEND > config.json `backend` > unsloth."""
     name = (override or os.environ.get("BENCH_BACKEND") or (cfg or {}).get("backend") or "unsloth").lower()
-    name = {"llama.cpp": "llamacpp", "llama-server": "llamacpp", "llama": "llamacpp"}.get(name, name)
+    name = {"llama.cpp": "llamacpp", "llama-server": "llamacpp", "llama": "llamacpp",
+            "strata-engine": "strata"}.get(name, name)
     if name not in BACKENDS:
         raise ValueError(f"unknown backend {name!r}; expected one of {BACKENDS}")
     return name

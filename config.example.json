@@ -15,6 +15,12 @@
     "model": null,
     "send_llamacpp_params": false
   },
+  "strata": {
+    "bin": null,
+    "port": 8089,
+    "host": "127.0.0.1",
+    "load_timeout": 900
+  },
   "judge": {
     "mode": "",
     "base_url": "",

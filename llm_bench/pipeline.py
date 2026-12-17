@@ -94,6 +94,8 @@ def phase1(
         ("--max-refine-passes", getattr(args, "max_refine_passes", None)),
         ("--showdown-top-k", getattr(args, "showdown_top_k", None)),
         ("--showdown-probes", getattr(args, "showdown_probes", None)),
+        ("--min-decode-tps", getattr(args, "min_decode_tps", None)),
+        ("--strata-profile", getattr(args, "strata_profile", None)),
     ]:
         if val is not None:
             cmd.extend([flag, str(val)])
@@ -197,6 +199,8 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=None)
     ap.add_argument("--min-p", type=float, default=None)
     ap.add_argument("--presence-penalty", type=float, default=None)
+    ap.add_argument("--min-decode-tps", type=float, default=None)
+    ap.add_argument("--strata-profile", default=None)
     ap.add_argument("--min-samples", type=int, default=8, help="Early stop: minimum non-infra samples")
     ap.add_argument("--stop-below", type=float, default=0.5, help="Early stop: upper-bound score threshold")
     ap.add_argument("--no-early-stop", action="store_true")

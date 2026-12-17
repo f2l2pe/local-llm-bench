@@ -37,6 +37,8 @@ MAX_LESSONS_LINES = 25
 LLAMACPP = (os.environ.get("BENCH_BACKEND") or "").lower() == "llamacpp"
 # BENCH_BACKEND=openai: any OpenAI-compatible server the user runs; unmanaged (never started or loaded here).
 OPENAI_COMPAT = (os.environ.get("BENCH_BACKEND") or "").lower() == "openai"
+# BENCH_BACKEND=strata: managed `strata serve` backend (started by the benchmark, not by this script).
+STRATA = (os.environ.get("BENCH_BACKEND") or "").lower() == "strata"
 LOCAL_USAGE_LOG_PATH = Path(os.environ["LOCAL_USAGE_LOG"]) if os.environ.get("LOCAL_USAGE_LOG") else None
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".mypy_cache", ".pytest_cache"}
@@ -337,7 +339,7 @@ def server_root(base_url: str) -> str:
 
 def is_server_reachable(base_url: str, api_key: str, timeout: int = 3) -> bool:
     """Probe server reachability without spawning anything."""
-    if LLAMACPP or OPENAI_COMPAT:
+    if LLAMACPP or OPENAI_COMPAT or STRATA:
         try:
             api_request(base_url, api_key, "/models", payload=None, timeout=timeout)
             return True
@@ -428,6 +430,8 @@ def ensure_server_running(
         raise RuntimeError(f"OpenAI-compatible server is not reachable at {base_url} (the openai backend is unmanaged; start it yourself).")
     if LLAMACPP:
         raise RuntimeError(f"llama-server is not reachable at {base_url} (the benchmark starts it; check logs/).")
+    if STRATA:
+        raise RuntimeError(f"Strata server is not reachable at {base_url} (the benchmark starts it; check logs/).")
     if not auto_start:
         raise RuntimeError(f"Unsloth API is not reachable at {base_url} (auto-start disabled).")
 

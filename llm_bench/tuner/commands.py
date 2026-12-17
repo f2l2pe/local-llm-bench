@@ -33,6 +33,7 @@ def cmd_probe(args: argparse.Namespace, cfg: dict) -> int:
             yarn_orig_ctx=args.yarn_orig_ctx,
             moe_cache_mib=getattr(args, "moe_cache_mib", None),
             moe_cache_cpu_share=getattr(args, "moe_cache_cpu_share", None),
+            strata_profile=getattr(args, "strata_profile", None),
         )
         uc.load_model(cfg["base_url"], cfg["api_key"], payload)
 

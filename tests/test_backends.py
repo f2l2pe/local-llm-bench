@@ -143,6 +143,22 @@ class TestAttachMode(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             be.load({"model_path": "o/r"})
 
+    def test_extract_status_meta_vulkan_resident_mib(self):
+        self.assertEqual(
+            uc.extract_status_meta({"resident_mib": 3494, "resident_vulkan_mib": {"0": 11150}})["resident_mib"],
+            11150,
+        )
+        self.assertEqual(
+            uc.extract_status_meta({"resident_mib": 11203, "resident_vulkan_mib": None})["resident_mib"],
+            11203,
+        )
+        self.assertEqual(
+            uc.extract_status_meta({"resident_mib": None, "resident_vulkan_mib": {"0": 6000, "1": 5000}})[
+                "resident_mib"
+            ],
+            11000,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

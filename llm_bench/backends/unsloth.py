@@ -42,7 +42,7 @@ def load_config(config_path: Path | None = None, backend: str | None = None) -> 
     base_url = os.environ.get("UNSLOTH_BASE_URL") or cfg.get("base_url") or DEFAULT_BASE_URL
     api_key = os.environ.get("UNSLOTH_API_KEY") or cfg.get("api_key") or ""
     chosen = (backend or os.environ.get("BENCH_BACKEND") or cfg.get("backend") or "unsloth").lower()
-    if chosen == "unsloth" and (not api_key or api_key.startswith("YOUR_")):
+    if chosen == "unsloth" and api_key.startswith("YOUR_"):
         print(
             "[warn] No Unsloth API key set. Put it in config.json (see config.example.json) "
             "or export UNSLOTH_API_KEY.",
@@ -55,6 +55,7 @@ def load_config(config_path: Path | None = None, backend: str | None = None) -> 
         "backend": cfg.get("backend"),
         "llamacpp": cfg.get("llamacpp") or {},
         "openai": cfg.get("openai") or {},
+        "strata": cfg.get("strata") or {},
         "judge": cfg.get("judge") or {},
         "config_path": str(path),
     }
@@ -114,6 +115,23 @@ def _pick(dicts: list[dict], *keys: str):
     return None
 
 
+def _extract_resident_mib(sources: list[dict]):
+    """Return total resident VRAM in MiB, preferring resident_vulkan_mib when larger."""
+    base = _pick(sources, "resident_mib", "vram_resident_mib", "used_mib")
+    vk = _pick(sources, "resident_vulkan_mib")
+    vk_total = None
+    if isinstance(vk, dict):
+        vals = [v for v in vk.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if vals:
+            vk_total = sum(vals)
+    elif isinstance(vk, (int, float)) and not isinstance(vk, bool):
+        vk_total = vk
+
+    if isinstance(base, (int, float)) and not isinstance(base, bool) and vk_total is not None:
+        return max(base, vk_total)
+    return vk_total if vk_total is not None else base
+
+
 def extract_status_meta(status: dict) -> dict:
     """Normalize model, VRAM, offload, and speculative decoding fields from status JSON."""
     if not isinstance(status, dict):
@@ -130,7 +148,7 @@ def extract_status_meta(status: dict) -> dict:
     return {
         "model_id": _pick(sources, "model_identifier", "active_model", "model_id", "model_path"),
         "gguf_variant": _pick(sources, "gguf_variant", "quantization", "quant"),
-        "resident_mib": _pick(sources, "resident_mib", "vram_resident_mib", "used_mib"),
+        "resident_mib": _extract_resident_mib(sources),
         "gpu_weights_mib": _pick(sources, "gpu_weights_mib", "gpu_mib"),
         "host_weights_mib": _pick(sources, "host_weights_mib", "cpu_mib", "host_mib"),
         "n_cpu_moe": _pick(sources, "n_cpu_moe"),

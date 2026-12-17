@@ -18,6 +18,9 @@ def build_load_payload(
     yarn_orig_ctx: int | None = None,
     moe_cache_mib: str | int | None = None,
     moe_cache_cpu_share: float | None = None,
+    vram_reserve_mib: int | None = None,
+    spec_cost: bool | None = None,
+    strata_profile: str | None = None,
 ) -> dict:
     """Build a normalized `/api/inference/load` payload.
 
@@ -56,6 +59,12 @@ def build_load_payload(
             extra.extend(["--moe-cache-cpu-share", str(moe_cache_cpu_share)])
     if extra:
         payload["llama_extra_args"] = extra
+    if vram_reserve_mib is not None:
+        payload["vram_reserve_mib"] = vram_reserve_mib
+    if spec_cost is not None:
+        payload["spec_cost"] = bool(spec_cost)
+    if strata_profile:
+        payload["strata_profile"] = strata_profile
     return {k: v for k, v in payload.items() if v is not None}
 
 

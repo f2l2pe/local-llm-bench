@@ -538,6 +538,28 @@ class TestHeadlessAutoStart(unittest.TestCase):
             self.assertTrue(first_flags & breakaway)
             self.assertFalse(second_flags & breakaway)
 
+    def test_strata_backend_probes_models_and_never_autostarts(self):
+        with mock.patch.object(run_local, "STRATA", True), mock.patch.object(
+            run_local, "LLAMACPP", False
+        ), mock.patch.object(run_local, "OPENAI_COMPAT", False):
+            api_mock = mock.Mock(return_value={"data": []})
+            with mock.patch.object(run_local, "api_request", api_mock):
+                reachable = run_local.is_server_reachable("http://127.0.0.1:8089/v1", "strata")
+        self.assertTrue(reachable)
+        api_mock.assert_called_once()
+        self.assertEqual(api_mock.call_args[0][2], "/models")
+        self.assertNotEqual(api_mock.call_args[0][2], "/api/inference/status")
+
+        with mock.patch.object(run_local, "STRATA", True), mock.patch.object(
+            run_local, "LLAMACPP", False
+        ), mock.patch.object(run_local, "OPENAI_COMPAT", False), mock.patch.object(
+            run_local, "is_server_reachable", return_value=False
+        ), mock.patch.object(run_local, "_spawn_detached") as spawn_mock:
+            with self.assertRaises(RuntimeError) as ctx:
+                run_local.ensure_server_running("http://127.0.0.1:8089/v1", "strata", {}, auto_start=True)
+        self.assertIn("Strata", str(ctx.exception))
+        spawn_mock.assert_not_called()
+
 
 class TestRepoMapAstGrepAndRuff(unittest.TestCase):
     def setUp(self):

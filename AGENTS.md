@@ -11,6 +11,7 @@ Layout: `bench.py` (CLI), `pipeline.py` (batch tune + run), `roster.py` (models.
    - Unsloth: run `python bench.py status`. If the server is unreachable, ask the user to start it (`scripts/start_server.*`). If the API key is missing, tell them to copy `config.example.json` to `config.json` and fill in `api_key` (or export `UNSLOTH_API_KEY`). Never invent or print keys.
    - llama.cpp: ask for the path to `llama-server` (or check `PATH`) and set `"backend": "llamacpp"` and `llamacpp.bin` in `config.json` (or pass `--backend llamacpp`). No API key is needed. The benchmark starts and stops the server itself; MTP speculative modes are skipped.
    - OpenAI-compatible (`--backend openai`): ask for `base_url` (default `http://127.0.0.1:8080/v1`) and optional `model` / `api_key`, set `"backend": "openai"` and `openai.*` in `config.json` (or `OPENAI_BASE_URL` / `OPENAI_MODEL` / `OPENAI_API_KEY`), verify with `python bench.py --backend openai status` and `probe`, then skip Phase 1 (`tune`) and run `python bench.py --backend openai run --tag <tag>` directly.
+   - Strata (`--backend strata`): auto-discovers Unsloth's installed `strata.cmd` from `active.json` (or set `strata.bin` / `STRATA_BIN`); optional `--strata-profile <json>` passes a custom launch profile; no API key needed. The benchmark manages `strata serve` itself and cleans up the Windows process tree on exit.
 1. Confirm connectivity: `python bench.py status` for Unsloth; for llama.cpp the server only runs during a command, so skip this and go to step 2.
 2. Ask for the GPU and its VRAM. Suggest `vram_cap_mib` about 2-4 GiB below it.
 3. Run `python bench.py list-models` to show the current roster.
@@ -36,6 +37,7 @@ Layout: `bench.py` (CLI), `pipeline.py` (batch tune + run), `roster.py` (models.
 - Prefer dense-only LoRAs (`attn_*` / `output.weight`, `< 5 MiB` overhead) over MoE-touching LoRAs (~65–71 MiB overhead + steep speed drop) under tight `vram_cap_mib`, and pass `--tune-file tune/<base_tag>.json` when benchmarking adapters on an already-tuned base model.
 - In custom `chat_complete` probes on thinking models, use `max_tokens >= 2048` and inspect `reasoning` / `finish_reason` before treating empty `content` as a refusal.
 - When tuning MoE models with `n_cpu_moe > 0` (`bench.py tune` / `pipeline.py --phase 1`), pass `--moe-cache-mib off,auto,2048,3072`: dynamic expert caching avoids PCIe stalls on offloaded layers with ~0 MiB reported VRAM overhead.
+- Pass `--min-decode-tps <N>` to `bench.py tune` / `pipeline.py --phase 1` to reject tuned configs whose decode throughput falls below the given tok/s floor (useful for interactive agent tasks).
 - In `tests/test_tune.py`, mock `os.cpu_count` explicitly (`24` -> `[8, 12, 16]`, `16` -> `[7, 10, 14]`) whenever asserting exact thread-sweep values from `default_thread_sweep`.
 
 ## ICM context routing (multi-step work)
