@@ -102,6 +102,7 @@ def phase1(
         ("--max-refine-passes", getattr(args, "max_refine_passes", None)),
         ("--showdown-top-k", getattr(args, "showdown_top_k", None)),
         ("--showdown-probes", getattr(args, "showdown_probes", None)),
+        ("--screen-max-tokens", getattr(args, "screen_max_tokens", None)),
         ("--min-decode-tps", getattr(args, "min_decode_tps", None)),
         ("--strata-profile", getattr(args, "strata_profile", None)),
     ]:
@@ -181,6 +182,7 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--yarn-orig-ctx", type=int, default=None, help="Inject YaRN only when --ctx exceeds this")
     ap.add_argument("--max-tokens", type=int, default=None, help="Phase 1 probe token cap")
+    ap.add_argument("--screen-max-tokens", type=int, default=None, help="Phase 1 slow-model screening generation cap (0/omitted disables)")
     ap.add_argument("--temp", type=float, default=0.2)
     ap.add_argument("--reasoning-effort", default=None)
     ap.add_argument("--seed", type=int, default=1000)

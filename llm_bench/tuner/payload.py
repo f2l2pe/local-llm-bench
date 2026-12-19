@@ -42,7 +42,9 @@ def build_load_payload(
         "n_parallel": 1,
         "load_mode": load_mode,
     }
-    if spec_val and "mtp" in spec_val and draft_n is not None:
+    if spec_val and draft_n is not None and any(
+        s in spec_val for s in ("mtp", "dflash", "dspark")
+    ):
         payload["spec_draft_n_max"] = draft_n
 
     extra: list[str] = []

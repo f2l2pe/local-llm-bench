@@ -169,7 +169,19 @@ def load_model(
     if _BACKEND is not None:
         return _BACKEND.load(payload)
     url = f"{_api_root(base_url)}/api/inference/load"
-    resp = _request_json(url, api_key, payload=payload, timeout=timeout)
+    try:
+        resp = _request_json(url, api_key, payload=payload, timeout=timeout)
+    except RuntimeError as exc:
+        if "active_generations" not in str(exc):
+            raise
+        # A leftover/phantom generation blocks loads (409). The server's own
+        # remedy is to retry with force_cancel_active; bench owns the server
+        # during a load, so retry once with it set.
+        resp = _request_json(
+            url, api_key,
+            payload={**payload, "force_cancel_active": True},
+            timeout=timeout,
+        )
     if isinstance(resp, dict) and resp.get("error"):
         raise RuntimeError(f"Load failed: {resp['error']}")
 

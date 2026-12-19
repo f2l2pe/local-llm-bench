@@ -583,8 +583,9 @@ class TestTuneGranular(unittest.TestCase):
             self.assertEqual(warnings[0]["mtp_resident_delta_mib"], 0)
             self.assertFalse([r for r in data["rows"] if r["stage"] == "draft_n"])
             self.assertEqual(data["best"]["spec"], "none")
-            # spec_baseline uses load-only cache from offload_bs, so only 2 timed candidates run chat
-            self.assertEqual(len(chat_specs), 6)
+            # Load-only MTP precheck skips the timed probe: only the none candidate runs chat
+            # (warmup + 1 probe + mid-context)
+            self.assertEqual(len(chat_specs), 3)
 
     def test_spec_baseline_uses_load_only_when_offload_backed_off(self):
         loaded: list[tuple[int, str]] = []

@@ -20,6 +20,23 @@ from llm_bench.tuner.payload import MID_CONTEXT_PROMPT, build_mid_context_prompt
 # Recheck near-threshold decode measurements with extra probes to reduce noise.
 MIN_DECODE_TPS_RECHECK_FRACTION = 0.15
 
+# Below this measured decode speed, a full-length probe costs minutes per
+# candidate while adding little ranking signal: switch screening stages to a
+# reduced generation cap (showdown always re-measures at full length).
+# Kept low: at 20-50 tok/s a full tune is only a few minutes of generation,
+# while 128-token screening measurably inflates speculative-mode throughput
+# (acceptance decays over longer generations), which can mis-rank candidates.
+SLOW_SCREEN_TPS = 20.0
+SLOW_SHOWDOWN_PROBES = 3
+
+
+def screened_max_tokens(stage: str, max_tokens: int, screen_max_tokens: int, screen_active: bool) -> int:
+    """Generation cap for one candidate: reduced on screening stages once a
+    slow measured row has marked the model as slow; full length otherwise."""
+    if screen_active and screen_max_tokens > 0 and stage != "showdown":
+        return max(1, min(int(max_tokens), int(screen_max_tokens)))
+    return int(max_tokens)
+
 _FORBIDDEN_PROBE_NAMES = frozenset({
     "__import__", "open", "exec", "eval", "compile", "input", "globals", "locals",
     "vars", "getattr", "setattr", "delattr", "breakpoint", "help", "exit", "quit",
@@ -241,6 +258,23 @@ def _measure_probe(
     ]
     if not valid_tps:
         raise RuntimeError("probe returned no positive decode throughput")
+    # Noisy probes (same config re-measured 8-15% apart in tune logs) make
+    # stage margins coin flips. One extra probe, median-of-3, only when the
+    # spread is large enough to matter.
+    if len(valid_tps) >= 2:
+        med = statistics.median(valid_tps)
+        if med > 0 and (max(valid_tps) - min(valid_tps)) / med > 0.12:
+            extra_res, extra_meta = run_probe(
+                cfg, model_id, max_tokens, temp, reasoning_effort, seed=seed + 900,
+                top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
+            )
+            last_meta = extra_meta
+            tv = extra_res.get("tps")
+            if isinstance(tv, (int, float)) and not isinstance(tv, bool) and tv > 0:
+                tps_vals.append(tv)
+                valid_tps.append(float(tv))
+                if extra_res.get("prompt_tps") is not None:
+                    ptps_vals.append(extra_res["prompt_tps"])
     decode_tps = round(statistics.median(valid_tps), 1)
     if decode_tps <= 0:
         raise RuntimeError("probe returned zero decode throughput")
@@ -256,6 +290,7 @@ def _measure_probe(
         elif budget < 4096:
             mid_prompt = build_mid_context_prompt(max(256, budget))
     mid_prompt_tps = None
+    mid_rechecked = False
     if not mid_skipped:
         mid_res, mid_meta = run_probe(
             cfg, model_id, 128, temp, reasoning_effort, seed=seed + 500,
@@ -266,6 +301,22 @@ def _measure_probe(
         mid_prompt_tps = (
             round(mid_res["prompt_tps"], 1) if mid_res.get("prompt_tps") is not None else None
         )
+        # The mid-context rate is a single shot and drove turn_s estimates in
+        # tune logs (adjacent rows swinging 3-7x). Re-probe once, median-of-2,
+        # only when it disagrees wildly with the short-prompt median rate.
+        short_med = round(statistics.median(ptps_vals), 1) if ptps_vals else None
+        if mid_prompt_tps and short_med and (mid_prompt_tps > 3.0 * short_med or mid_prompt_tps < short_med / 3.0):
+            mid_res2, mid_meta2 = run_probe(
+                cfg, model_id, 128, temp, reasoning_effort, seed=seed + 501,
+                prompt=mid_prompt,
+                top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
+            )
+            last_meta = mid_meta2
+            if mid_res2.get("prompt_tps") is not None:
+                mid_prompt_tps = round(
+                    statistics.median([mid_prompt_tps, float(mid_res2["prompt_tps"])]), 1
+                )
+                mid_rechecked = True
 
     short_prompt_tps = round(statistics.median(ptps_vals), 1) if ptps_vals else None
     long_prompt_tps = None
@@ -311,6 +362,8 @@ def _measure_probe(
     }
     if long_prefill_probe:
         out["long_prompt_tps"] = long_prompt_tps
+    if mid_rechecked:
+        out["mid_prompt_rechecked"] = True
     return out
 
 

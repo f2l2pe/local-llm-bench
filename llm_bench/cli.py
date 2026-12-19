@@ -129,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--spec-modes", default="none,ngram,mtp,mtp+ngram")
     tn.add_argument("--draft-n", default="2,3,4")
     tn.add_argument("--load-modes", default="mmap,auto")
-    tn.add_argument("--threads", default=None, help="Optional -t override/list; default sweeps 50%/75%/100% of min(16, cpu_count-2) when offloaded")
+    tn.add_argument("--threads", default=None, help="Optional -t override/list; default sweeps 50%%/75%%/100%% of min(16, cpu_count-2) when offloaded")
     tn.add_argument("--threads-batch", type=int, default=None, help="-tb value used with thread sweeps (default: min(16, cpu_count-2))")
     tn.add_argument("--moe-cache-mib", default=None, help="Comma-separated --moe-cache-mib candidates when MoE-offloaded (e.g. off,auto,2048,3072)")
     tn.add_argument("--moe-cache-cpu-share", type=float, default=None, help="Optional --moe-cache-cpu-share fraction paired with active --moe-cache-mib")
@@ -162,6 +162,8 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--resume", action="store_true", default=False)
     tn.add_argument("--quality-gate", action="store_true", default=False)
     tn.add_argument("--max-tokens", type=int, default=384)
+    tn.add_argument("--screen-max-tokens", type=int, default=0,
+                    help="Once a probe measures below 50 tok/s decode, screening stages use this smaller generation cap (showdown stays full); 0 disables")
     tn.add_argument("--temp", type=float, default=0.2)
     tn.add_argument("--top-p", type=float, default=None)
     tn.add_argument("--top-k", type=int, default=None)

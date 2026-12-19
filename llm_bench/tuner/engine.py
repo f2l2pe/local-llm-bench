@@ -15,10 +15,13 @@ from llm_bench.tuner.offload import _refuse_unmanaged, eval_with_backoff, find_m
 from llm_bench.tuner.payload import build_load_payload
 from llm_bench.tuner.probe import (
     MIN_DECODE_TPS_RECHECK_FRACTION,
+    SLOW_SCREEN_TPS,
+    SLOW_SHOWDOWN_PROBES,
     _measure_probe,
     _quality_gate_decide,
     _run_quality_probe,
     _safe_error,
+    screened_max_tokens,
 )
 
 DEFAULT_STRATA_VRAM_HEADROOM_MIB = 64
@@ -32,6 +35,19 @@ _CFG_FIELDS = (
     "load_mode", "threads", "threads_batch", "moe_cache_mib",
     "moe_cache_cpu_share", "vram_reserve_mib", "spec_cost", "strata_profile",
 )
+
+
+def _is_draft_spec(spec: str | None) -> bool:
+    """True for speculative modes driven by a draft model/head (draft_n applies)."""
+    return bool(spec) and any(k in spec for k in ("mtp", "dflash", "dspark"))
+
+
+def _absent_warning(spec: str) -> str:
+    if "dflash" in spec:
+        return "dflash_no_sidecar_detected"
+    if "dspark" in spec:
+        return "dspark_no_sidecar_detected"
+    return "mtp_no_head_detected"
 
 
 def _parse_int_list(raw: str) -> list[int] | None:
@@ -171,9 +187,11 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     if better_margin is None:
         better_margin = 0.03 if base_probes <= 2 else 0.02
     q4_turn_margin = _float_arg("q4_turn_margin", 0.06)
-    f16_turn_margin = _float_arg("f16_turn_margin", -0.01)
+    # f16 keeps its quality preference, but must not be slower to displace q8_0
+    # (previously -0.01 let it win while up to 1% slower, spending VRAM for nothing).
+    f16_turn_margin = _float_arg("f16_turn_margin", 0.0)
     showdown_q4_win_margin = _float_arg("showdown_q4_win_margin", 0.06)
-    showdown_f16_tolerance = _float_arg("showdown_f16_tolerance", 0.01)
+    showdown_f16_tolerance = _float_arg("showdown_f16_tolerance", 0.005)
     tuning_margins = {
         "better_margin": float(better_margin),
         "q4_turn_margin": float(q4_turn_margin),
@@ -185,6 +203,14 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     rows: list[dict] = []
     seen: dict[tuple, dict] = {}
     q8_baseline_probe: dict | None = None
+    try:
+        screen_max_tokens = max(0, int(getattr(args, "screen_max_tokens", 0) or 0))
+    except (TypeError, ValueError):
+        print("[error] --screen-max-tokens must be a non-negative integer", flush=True)
+        return 2
+    # Set once a timed row measures below SLOW_SCREEN_TPS; screening stages
+    # then generate fewer tokens per probe (showdown always full length).
+    screen_active = False
     judge_cfg = judge.resolve_judge_config(cfg) if getattr(args, "quality_gate", False) else None
 
     probe_sig = {
@@ -198,6 +224,8 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
         "probes": base_probes,
         "run_probes": run_probes,
         "max_tokens": args.max_tokens,
+        "screen_max_tokens": screen_max_tokens,
+        "slow_screen_tps": SLOW_SCREEN_TPS if screen_max_tokens > 0 else None,
         "temp": args.temp,
         "seed": args.seed,
         "reasoning_effort": getattr(args, "reasoning_effort", None),
@@ -247,7 +275,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     ) -> dict:
         n_cpu_moe = offload_val if axis == "moe" else 0
         gpu_layers = 99 if axis == "moe" else offload_val
-        eff_draft = draft_n if (spec and "mtp" in spec) else None
+        eff_draft = draft_n if _is_draft_spec(spec) else None
         return {
             "offload": offload_val,
             "n_cpu_moe": n_cpu_moe,
@@ -275,7 +303,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                 c["n_cpu_moe"] = c["offload"] if axis == "moe" else 0
             if "gpu_layers" not in overrides:
                 c["gpu_layers"] = 99 if axis == "moe" else c["offload"]
-        if not (c.get("spec") and "mtp" in c["spec"]):
+        if not _is_draft_spec(c.get("spec")):
             c["draft_n"] = None
         if not c.get("moe_cache_mib"):
             c["moe_cache_cpu_share"] = None
@@ -428,7 +456,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     def eval_candidate(stage: str, c: dict, *, probes_override: int | None = None,
                        bypass_cache: bool = False) -> dict:
         """Load + timed probes. Returns the cached row verbatim (never `None`)."""
-        nonlocal q8_baseline_probe
+        nonlocal q8_baseline_probe, screen_active
         key = _key(c)
         if key in seen and not bypass_cache:
             return seen[key]
@@ -471,13 +499,15 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             return row
 
         model_id = meta.get("model_id") or args.model
+        measure_tokens = screened_max_tokens(stage, args.max_tokens, screen_max_tokens, screen_active)
+        screened = measure_tokens < args.max_tokens
         measure_probes = probes_override if probes_override is not None else run_probes
         measure_fn = bench_attr("_measure_probe", _measure_probe)
         recheck_used = False
         try:
             measured = measure_fn(
                 cfg, model_id, measure_probes,
-                args.max_tokens, args.temp, args.reasoning_effort,
+                measure_tokens, args.temp, args.reasoning_effort,
                 args.seed, top_p=getattr(args, "top_p", None), top_k=getattr(args, "top_k", None),
                 min_p=getattr(args, "min_p", None),
                 presence_penalty=getattr(args, "presence_penalty", None),
@@ -497,7 +527,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                     try:
                         rechecked = measure_fn(
                             cfg, model_id, recheck_probes,
-                            args.max_tokens, args.temp, args.reasoning_effort,
+                            measure_tokens, args.temp, args.reasoning_effort,
                             args.seed + 1000, top_p=getattr(args, "top_p", None),
                             top_k=getattr(args, "top_k", None),
                             min_p=getattr(args, "min_p", None),
@@ -534,6 +564,15 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             print(f"{_label(stage, c)} | probe_error: {err}", flush=True)
             return row
 
+        if not screen_active and float(measured["decode_tps"]) < SLOW_SCREEN_TPS:
+            screen_active = True
+            if screen_max_tokens > 0:
+                print(
+                    f"[tune] slow model detected (decode={measured['decode_tps']} tok/s < "
+                    f"{SLOW_SCREEN_TPS:g}); screening probes capped at "
+                    f"{screened_max_tokens(stage, args.max_tokens, screen_max_tokens, True)} tokens",
+                    flush=True,
+                )
         measured_meta = measured.get("meta") if isinstance(measured.get("meta"), dict) else {}
         post_probe_resident_mib = measured_meta.get("resident_mib")
         vram_readings = [v for v in (load_resident_mib, post_probe_resident_mib) if v is not None]
@@ -552,6 +591,11 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
         }
         if "mid_prompt_skipped" in measured:
             row["mid_prompt_skipped"] = bool(measured.get("mid_prompt_skipped"))
+        if measured.get("mid_prompt_rechecked"):
+            row["mid_prompt_rechecked"] = True
+        if screened:
+            row["screened"] = True
+            row["measure_max_tokens"] = measure_tokens
         if recheck_used:
             row["recheck_probes"] = recheck_probes
         if peak_resident_mib is None:
@@ -664,7 +708,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                     ]
                     rows.extend(restored)
                     for r in restored:
-                        if r.get("stage") in ("offload_bs", "spec_baseline"):
+                        if r.get("stage") in ("offload_bs", "spec_baseline", "spec_mtp_check"):
                             if _cacheable_load_row(r):
                                 seen[_load_key(r)] = r
                         elif r.get("stage") != "showdown" and _cacheable_row(r):
@@ -770,7 +814,8 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     else:
         try:
             m_min = bench_attr("find_min_fitting_offload", find_min_fitting_offload)(
-                _load_at_offload, 1, max(1, max_layers), axis
+                _load_at_offload, 1, max(1, max_layers), axis,
+                cap_mib=float(effective_vram_cap_mib),
             )
         except Exception as exc:
             print(f"[tune] offload search failed: {_safe_error(exc)}", flush=True)
@@ -786,7 +831,8 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                 best = None
                 try:
                     m_min = bench_attr("find_min_fitting_offload", find_min_fitting_offload)(
-                        _load_at_offload, 1, max(1, max_layers), axis, check_full=False
+                        _load_at_offload, 1, max(1, max_layers), axis, check_full=False,
+                        cap_mib=float(effective_vram_cap_mib),
                     )
                 except Exception as exc:
                     print(f"[tune] offload search failed: {_safe_error(exc)}", flush=True)
@@ -802,6 +848,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             "effective_vram_cap_mib": effective_vram_cap_mib,
             "fast": fast,
             "tuning_margins": tuning_margins,
+            "failed": True,
             "best": None, "best_payload": None,
             "probe_sig": probe_sig,
             "env": _collect_env_fingerprint(cfg),
@@ -858,16 +905,63 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     skip_sweep = bool(threads_arg) and len(sweep) == 1 and threads_batch is None
     eff_threads_batch = threads_batch if threads_batch is not None else max_t
     mtp_no_head = False
+    dflash_absent = False
+    dspark_absent = False
 
     def _eval_spec_and_draft(spec_stage: str, draft_stage: str) -> None:
-        nonlocal best, mtp_no_head
-        mtp_won = False
+        nonlocal best, mtp_no_head, dflash_absent, dspark_absent
+        draft_won = False
         for spec in spec_modes:
             if spec == best["spec"]:
                 continue
             if mtp_no_head and "mtp" in spec:
                 continue
+            if dflash_absent and "dflash" in spec:
+                continue
+            if dspark_absent and "dspark" in spec:
+                continue
             cand = _cfg_from(best, spec=spec, draft_n=best.get("draft_n") or base_draft)
+            if _is_draft_spec(spec):
+                # Load-only drafter check first: a missing MTP head / sidecar
+                # shows up as a ~0 MiB resident delta vs spec=none, sparing a
+                # full timed probe.
+                mtp_load = eval_load_only("spec_mtp_check", cand)
+                delta = None
+                if mtp_load.get("status") == "ok":
+                    # Only precheck when the candidate fits at this offload; if it
+                    # needs backoff, the post-probe delta check below still applies.
+                    base_cfg = _cfg_from(cand, spec="none", draft_n=None)
+                    base_load = eval_load_only("spec_baseline", base_cfg)
+                    if isinstance(mtp_load.get("resident_mib"), (int, float)) and isinstance(
+                        base_load.get("resident_mib"), (int, float)
+                    ):
+                        delta = mtp_load["resident_mib"] - base_load["resident_mib"]
+                if delta is not None and abs(delta) < 16:
+                    warning = _absent_warning(spec)
+                    if "dflash" in spec:
+                        dflash_absent = True
+                    elif "dspark" in spec:
+                        dspark_absent = True
+                    else:
+                        mtp_no_head = True
+                    print(
+                        f"[{spec_stage}] {spec}: resident delta {delta:g} MiB vs none "
+                        f"-> {warning} (load-only precheck, skipping timed probe)",
+                        flush=True,
+                    )
+                    rows.append({
+                        "stage": spec_stage, **cand,
+                        "load_resident_mib": mtp_load.get("resident_mib"),
+                        "post_probe_resident_mib": None,
+                        "resident_mib": mtp_load.get("resident_mib"),
+                        "decode_tps": None, "prompt_tps": None, "wall_s": None,
+                        "turn_s": None, "mid_prompt_tps": None,
+                        "status": "ok" if mtp_load.get("status") == "ok" else mtp_load.get("status"),
+                        "warning": warning,
+                        "mtp_resident_delta_mib": delta,
+                    })
+                    _save_checkpoint()
+                    continue
             row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, spec_stage, cand, axis)
             if row.get("status") not in ("ok", "below_min_tps"):
                 continue
@@ -892,7 +986,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                     row = th_row
 
             candidate_active = True
-            if "mtp" in spec:
+            if _is_draft_spec(spec):
                 base_cfg = _cfg_from(row, spec="none", draft_n=None)
                 base_row = eval_load_only("spec_baseline", base_cfg)
                 delta = None
@@ -902,20 +996,26 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                     delta = row["resident_mib"] - base_row["resident_mib"]
                 row["mtp_resident_delta_mib"] = delta
                 if delta is not None and abs(delta) < 16:
-                    row["warning"] = "mtp_no_head_detected"
+                    warning = _absent_warning(spec)
+                    row["warning"] = warning
                     candidate_active = False
-                    mtp_no_head = True
+                    if "dflash" in spec:
+                        dflash_absent = True
+                    elif "dspark" in spec:
+                        dspark_absent = True
+                    else:
+                        mtp_no_head = True
                     print(
                         f"[{spec_stage}] {spec}: resident delta 0 MiB vs none -> "
-                        f"mtp_no_head_detected (skipping draft_n sweep)",
+                        f"{warning} (skipping draft_n sweep)",
                         flush=True,
                     )
 
             if candidate_active and _better(row, best):
                 best = row
-                mtp_won = "mtp" in spec
+                draft_won = _is_draft_spec(spec)
 
-        if best["spec"] and "mtp" in best["spec"] and mtp_won:
+        if _is_draft_spec(best["spec"]) and draft_won:
             for dn in draft_n_list:
                 if dn == best["draft_n"]:
                     continue
@@ -932,7 +1032,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
             row = eval_candidate("spec", cand)
             if _better(row, best):
                 best = row
-        if best["spec"] and "mtp" in best["spec"]:
+        if _is_draft_spec(best["spec"]):
             for dn in draft_n_list:
                 if dn == best["draft_n"]:
                     continue
@@ -975,9 +1075,18 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                     if _better(row, best, margin=0.0):
                         best = row
         else:
-            # 100% GPU (or dense layers-only): fixed 6 threads, no sweep.
+            # 100% GPU: decode threads are irrelevant, but batch (prefill)
+            # threads measurably move prompt throughput on some builds, so
+            # sweep threads_batch at the fixed decode-thread count.
             best["threads"] = threads_list[0] if threads_list else 6
-            best["threads_batch"] = None
+            if not skip_sweep:
+                for tb in sweep:
+                    if tb == best.get("threads_batch"):
+                        continue
+                    cand = _cfg_from(best, threads_batch=tb)
+                    row = bench_attr("eval_with_backoff", eval_with_backoff)(eval_candidate, "threads", cand, axis)
+                    if _better(row, best, margin=0.0):
+                        best = row
 
         # ---------------------------------------------------------- Stage 4b: MoE expert GPU cache
         if axis == "moe" and best["n_cpu_moe"] > 0 and moe_cache_levels:
@@ -1080,23 +1189,48 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
         ):
             unique_ok[_key(r)] = r  # later rows win
     ranked = sorted(unique_ok.values(), key=lambda r: r["turn_s"])
-    top_k = ranked[: max(0, args.showdown_top_k)]
+    limit = max(0, args.showdown_top_k)
+    top_k: list[dict] = []
+    # Diversity first: the best row of each spec mode gets a showdown slot
+    # before filling by turn time. Screened (128-token) rows can inflate
+    # speculative modes vs full-length measurements, so a pure turn-time
+    # top-K may crowd the true best mode out of the showdown entirely.
+    seen_specs: set = set()
+    for r in ranked:
+        if len(top_k) >= limit:
+            break
+        if r.get("spec") not in seen_specs:
+            top_k.append(r)
+            seen_specs.add(r.get("spec"))
+    for r in ranked:
+        if len(top_k) >= limit:
+            break
+        if _key(r) not in {_key(p) for p in top_k}:
+            top_k.append(r)
     if top_k and _key(best) not in {_key(r) for r in top_k}:
         top_k[-1] = best
 
-    if args.showdown_top_k > 1 and len(top_k) > 1 and run_showdown_probes <= run_probes:
+    effective_showdown_probes = run_showdown_probes
+    if screen_active and effective_showdown_probes > SLOW_SHOWDOWN_PROBES:
+        effective_showdown_probes = SLOW_SHOWDOWN_PROBES
+        print(
+            f"[tune] slow model: showdown probes capped at {effective_showdown_probes} "
+            f"(requested {run_showdown_probes})",
+            flush=True,
+        )
+    if args.showdown_top_k > 1 and len(top_k) > 1 and effective_showdown_probes <= run_probes:
         print(
             f"[warn] showdown skipped: --showdown-probes ({base_showdown_probes}) "
             f"must exceed effective --probes ({run_probes})",
             flush=True,
         )
-    if args.showdown_top_k > 1 and len(top_k) > 1 and run_showdown_probes > run_probes:
+    if args.showdown_top_k > 1 and len(top_k) > 1 and effective_showdown_probes > run_probes:
         pre_showdown_best = best
         survivors: list[dict] = []
         for r in top_k:
             row = eval_candidate(
                 "showdown", make_cfg_from_row(r),
-                probes_override=run_showdown_probes, bypass_cache=True,
+                probes_override=effective_showdown_probes, bypass_cache=True,
             )
             if row.get("status") == "ok" and row.get("turn_s") is not None:
                 survivors.append(row)
@@ -1122,7 +1256,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                 pre_showdown_best["gpu_layers"],
             )
             if winner_family != pre_family:
-                if best["spec"] and "mtp" in best["spec"]:
+                if _is_draft_spec(best["spec"]):
                     for dn in draft_n_list:
                         if dn == best["draft_n"]:
                             continue
@@ -1159,7 +1293,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
                 if _key(best) != _key(winner):
                     recheck = eval_candidate(
                         "showdown", make_cfg_from_row(best),
-                        probes_override=run_showdown_probes, bypass_cache=True,
+                        probes_override=effective_showdown_probes, bypass_cache=True,
                     )
                     if (
                         recheck.get("status") == "ok"
@@ -1202,7 +1336,7 @@ def _cmd_tune_impl(args: argparse.Namespace, cfg: dict) -> int:
     print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for r in rows:
         disp_status = "fits" if (
-            r.get("stage") in ("offload_bs", "spec_baseline") and r.get("status") == "ok"
+            r.get("stage") in ("offload_bs", "spec_baseline", "spec_mtp_check") and r.get("status") == "ok"
         ) else r["status"]
         print(
             f"| {r['stage']} | {r['n_cpu_moe']}/{r['gpu_layers']} | {r['kv']} | {r['spec']} | "
